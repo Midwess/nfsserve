@@ -660,6 +660,10 @@ impl<T: NFSFileSystem + Send + Sync + 'static> NFSTcp for NFSTcpListener<T> {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit/tcp_reply.rs"]
+mod tcp_reply_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -671,23 +675,6 @@ mod tests {
     use crate::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3, specdata3, stable_how};
     use crate::vfs::test_support::ContextRecordingFs;
     use crate::vfs::{AuthContext, DirEntry, ReadDirResult, VFSCapabilities};
-
-    #[tokio::test]
-    async fn vectored_reply_advances_past_partial_marker_and_body() {
-        let reply = b"rpc reply";
-        for capacity in [2, 5] {
-            let (mut sender, mut receiver) = tokio::io::duplex(capacity);
-            let mut record = [0; 4 + b"rpc reply".len()];
-            let (sent, received) = tokio::join!(
-                write_record_with_idle_timeout(&mut sender, reply, Duration::from_secs(1)),
-                receiver.read_exact(&mut record),
-            );
-            sent.unwrap();
-            received.unwrap();
-            assert_eq!(record[..4], (0x8000_0000 | reply.len() as u32).to_be_bytes());
-            assert_eq!(&record[4..], reply);
-        }
-    }
 
     struct PendingWriter;
 

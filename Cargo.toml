@@ -10,7 +10,7 @@ keywords = ["nfs"]
 license = "AGPL-3.0"
 categories = ["network-programming", "filesystem"]
 publish = true
-include = ["src/**", "examples/**", "Cargo.toml", "LICENSE", "LICENSE-MODIFICATIONS", "README.md"]
+include = ["src/**", "tests/**", "examples/**", "Cargo.toml", "LICENSE", "LICENSE-MODIFICATIONS", "README.md"]
 
 
 [lib]
