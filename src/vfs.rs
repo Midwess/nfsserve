@@ -129,6 +129,19 @@ pub struct CommitResult {
     pub verifier: writeverf3,
 }
 
+/// The creation mode and any initial attributes supplied by the client.
+pub enum CreateMode {
+    Unchecked(sattr3),
+    Guarded(sattr3),
+    Exclusive,
+}
+
+/// A file creation result and the parent directory's cache consistency data.
+pub struct CreateReply {
+    pub file: Result<(fileid3, Option<fattr3>), nfsstat3>,
+    pub directory: wcc_data,
+}
+
 /// The basic API to implement to provide an NFS file system
 ///
 /// Opaque FH
@@ -251,6 +264,42 @@ pub trait NFSFileSystem: Sync {
             return Err(nfsstat3::NFS3ERR_EXIST);
         }
         self.create(auth, dir, name, attributes).await
+    }
+
+    /// Creates a file and returns attributes of the parent from the mutation.
+    async fn create_with_wcc(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+        mode: CreateMode,
+    ) -> CreateReply {
+        let before = self.reply_attributes(auth, dir).await;
+        let file = match mode {
+            CreateMode::Unchecked(attributes) => self
+                .create(auth, dir, name, attributes)
+                .await
+                .map(|(id, attr)| (id, Some(attr))),
+            CreateMode::Guarded(attributes) => self
+                .create_guarded(auth, dir, name, attributes)
+                .await
+                .map(|(id, attr)| (id, Some(attr))),
+            CreateMode::Exclusive => self.create_exclusive(auth, dir, name).await.map(|id| (id, None)),
+        };
+        let after = self.reply_attributes(auth, dir).await;
+        CreateReply {
+            file,
+            directory: wcc_data {
+                before: before.map_or(pre_op_attr::Void, |attr| {
+                    pre_op_attr::attributes(wcc_attr {
+                        size: attr.size,
+                        mtime: attr.mtime,
+                        ctime: attr.ctime,
+                    })
+                }),
+                after: after.map_or(post_op_attr::Void, post_op_attr::attributes),
+            },
+        }
     }
 
     /// Removes a directory. The default preserves the legacy shared hook.

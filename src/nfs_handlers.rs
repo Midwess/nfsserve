@@ -1487,73 +1487,26 @@ pub async fn nfsproc3_create(
     // found the directory, get the attributes
     let dirid = dirid.unwrap();
 
-    // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-    let mut target_attributes = nfs::sattr3::default();
-
-    match createhow {
+    let mut attributes = nfs::sattr3::default();
+    let mode = match createhow {
         createmode3::UNCHECKED => {
-            target_attributes.deserialize(input)?;
-            debug!("create unchecked {:?}", target_attributes);
+            attributes.deserialize(input)?;
+            crate::vfs::CreateMode::Unchecked(attributes)
         },
         createmode3::GUARDED => {
-            target_attributes.deserialize(input)?;
-            debug!("create guarded {:?}", target_attributes);
+            attributes.deserialize(input)?;
+            crate::vfs::CreateMode::Guarded(attributes)
         },
-        createmode3::EXCLUSIVE => {
-            debug!("create exclusive");
-        },
-    }
-
-    let fid: Result<nfs::fileid3, nfs::nfsstat3>;
-    let postopattr: nfs::post_op_attr;
-    // fill in the fid and post op attr here
-    if matches!(createhow, createmode3::EXCLUSIVE) {
-        // the API for exclusive is very slightly different
-        // We are not returning a post op attribute
-        fid = context
-            .vfs
-            .create_exclusive(&auth_from_context(context), dirid, &dirops.name)
-            .await;
-        postopattr = nfs::post_op_attr::Void;
-    } else {
-        // create!
-        let auth = auth_from_context(context);
-        let res = if matches!(createhow, createmode3::GUARDED) {
-            context.vfs.create_guarded(&auth, dirid, &dirops.name, target_attributes).await
-        } else {
-            context.vfs.create(&auth, dirid, &dirops.name, target_attributes).await
-        };
-        fid = res.map(|x| x.0);
-        postopattr = if let Ok((_, fattr)) = res {
-            nfs::post_op_attr::attributes(fattr)
-        } else {
-            nfs::post_op_attr::Void
-        };
-    }
-
-    // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
+        createmode3::EXCLUSIVE => crate::vfs::CreateMode::Exclusive,
     };
-    let wcc_res = nfs::wcc_data {
-        before: pre_dir_attr,
-        after: post_dir_attr,
-    };
-
-    match fid {
-        Ok(fid) => {
+    let reply = context
+        .vfs
+        .create_with_wcc(&auth_from_context(context), dirid, &dirops.name, mode)
+        .await;
+    let wcc_res = reply.directory;
+    match reply.file {
+        Ok((fid, attributes)) => {
+            let postopattr = attributes.map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes);
             debug!("create success --> {:?}, {:?}", fid, postopattr);
             make_success_reply(xid).serialize(output)?;
             nfs::nfsstat3::NFS3_OK.serialize(output)?;
