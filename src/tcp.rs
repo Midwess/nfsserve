@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::io::{Cursor, IoSliceMut};
+use std::io::{Cursor, IoSlice, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::context::RPCContext;
-use crate::rpcwire::{handle_rpc, try_stream_write};
+use crate::rpcwire::{handle_rpc, try_stream_write, RpcReply};
 use crate::transaction_tracker::TransactionTracker;
 use crate::vfs::{NFSFileSystem, WriteBody};
 
@@ -85,7 +85,7 @@ struct AdmittedRecord {
 
 enum Record {
     Request(Vec<u8>),
-    Reply(Vec<u8>),
+    Reply(RpcReply),
 }
 
 struct SocketBody<'a> {
@@ -134,8 +134,8 @@ impl<R> Streaming<'_, R> {
     }
 }
 
-type RpcFuture = Pin<Box<dyn Future<Output = (anyhow::Result<Option<Vec<u8>>>, AdmissionCredit)> + Send>>;
-type Reply = (Vec<u8>, AdmissionCredit);
+type RpcFuture = Pin<Box<dyn Future<Output = (anyhow::Result<Option<RpcReply>>, AdmissionCredit)> + Send>>;
+type Reply = (RpcReply, AdmissionCredit);
 
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
@@ -195,23 +195,6 @@ async fn read_exact_with_idle_timeout<R: AsyncRead + Unpin>(
     Ok(())
 }
 
-async fn write_all_with_idle_timeout<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    mut buf: &[u8],
-    idle_timeout: Duration,
-) -> io::Result<()> {
-    while !buf.is_empty() {
-        let written = tokio::time::timeout(idle_timeout, writer.write(buf))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC reply idle timeout"))??;
-        if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "connection stopped accepting an RPC reply"));
-        }
-        buf = &buf[written..];
-    }
-    Ok(())
-}
-
 async fn write_record_with_idle_timeout<W: AsyncWrite + Unpin>(
     writer: &mut W,
     reply: &[u8],
@@ -223,8 +206,17 @@ async fn write_record_with_idle_timeout<W: AsyncWrite + Unpin>(
         return Err(anyhow::anyhow!("RPC reply length exceeds record marker capacity"));
     }
     let marker = (length | (1 << 31)).to_be_bytes();
-    write_all_with_idle_timeout(writer, &marker, idle_timeout).await?;
-    write_all_with_idle_timeout(writer, reply, idle_timeout).await?;
+    let mut slices = [IoSlice::new(&marker), IoSlice::new(reply)];
+    let mut pending = &mut slices[..if reply.is_empty() { 1 } else { 2 }];
+    while !pending.is_empty() {
+        let written = tokio::time::timeout(idle_timeout, writer.write_vectored(pending))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC reply idle timeout"))??;
+        if written == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "connection stopped accepting an RPC reply").into());
+        }
+        IoSlice::advance_slices(&mut pending, written);
+    }
     Ok(())
 }
 
@@ -312,7 +304,7 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
         match try_stream_write(&record, payload as u32, &mut body, streaming.context, streaming.incarnation).await? {
             Some(reply) if body.remaining == 0 => {
                 return Ok(Some(AdmittedRecord {
-                    record: Record::Reply(reply),
+                    record: Record::Reply(RpcReply::Write(reply)),
                     credit,
                 }))
             },
@@ -357,17 +349,6 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
         read_exact_with_idle_timeout(reader, &mut next_marker, limits.header_idle_timeout, "RPC record header").await?;
         marker = u32::from_be_bytes(next_marker);
     }
-}
-
-async fn process_record(
-    bytes: Vec<u8>,
-    context: RPCContext,
-    connection_incarnation: u64,
-) -> anyhow::Result<Option<Vec<u8>>> {
-    let mut output = Vec::new();
-    let should_reply =
-        handle_rpc(&mut Cursor::new(bytes), &mut Cursor::new(&mut output), context, connection_incarnation).await?;
-    Ok(should_reply.then_some(output))
 }
 
 async fn process_stream_inner<R, W>(
@@ -422,12 +403,13 @@ where
         (writer, reply_rx, false),
         move |(mut writer, mut receiver, writer_failed)| async move {
             let (reply, credit) = receiver.recv().await?;
+            let reply = reply.as_ref();
             let result = if writer_failed {
                 Ok(())
             } else if reply.len() > reply_limit {
                 Err(anyhow::anyhow!("RPC reply length {} exceeds limit {reply_limit}", reply.len()))
             } else {
-                write_record_with_deadlines(&mut writer, &reply, reply_idle_timeout, reply_total_timeout).await
+                write_record_with_deadlines(&mut writer, reply, reply_idle_timeout, reply_total_timeout).await
             };
             drop(credit);
             let writer_failed = writer_failed || result.is_err();
@@ -493,7 +475,7 @@ where
                             Record::Request(bytes) => {
                                 let record_context = context.clone();
                                 inflight.push(Box::pin(async move {
-                                    let result = process_record(bytes, record_context, connection_incarnation).await;
+                                    let result = handle_rpc(&mut Cursor::new(bytes), record_context, connection_incarnation).await;
                                     (result, record.credit)
                                 }));
                             }
@@ -689,6 +671,23 @@ mod tests {
     use crate::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, sattr3, specdata3, stable_how};
     use crate::vfs::test_support::ContextRecordingFs;
     use crate::vfs::{AuthContext, DirEntry, ReadDirResult, VFSCapabilities};
+
+    #[tokio::test]
+    async fn vectored_reply_advances_past_partial_marker_and_body() {
+        let reply = b"rpc reply";
+        for capacity in [2, 5] {
+            let (mut sender, mut receiver) = tokio::io::duplex(capacity);
+            let mut record = [0; 4 + b"rpc reply".len()];
+            let (sent, received) = tokio::join!(
+                write_record_with_idle_timeout(&mut sender, reply, Duration::from_secs(1)),
+                receiver.read_exact(&mut record),
+            );
+            sent.unwrap();
+            received.unwrap();
+            assert_eq!(record[..4], (0x8000_0000 | reply.len() as u32).to_be_bytes());
+            assert_eq!(&record[4..], reply);
+        }
+    }
 
     struct PendingWriter;
 

@@ -1,6 +1,6 @@
 #![allow(clippy::upper_case_acronyms)]
 #![allow(dead_code)]
-use std::io::{Read, Write};
+use std::io::{self, Cursor, Read, Write};
 
 use byteorder::{ReadBytesExt, WriteBytesExt};
 use num_derive::{FromPrimitive, ToPrimitive};
@@ -11,6 +11,7 @@ use crate::context::RPCContext;
 use crate::nfs;
 use crate::nfs::stable_how;
 use crate::rpc::*;
+use crate::rpcwire::RpcReply;
 use crate::tcp::MAX_RPC_RECORD_BYTES;
 use crate::vfs::{
     AuthContext, CommitRequestContext, RpcRequestContext, VFSCapabilities, WriteRequestContext, WriteResult,
@@ -161,20 +162,27 @@ enum NFSProgram {
     INVALID = 22,
 }
 
-pub async fn handle_nfs(
+pub(crate) async fn handle_nfs(
     xid: u32,
     call: call_body,
     input: &mut std::io::Cursor<Vec<u8>>,
-    output: &mut impl Write,
     context: &RPCContext,
     connection_incarnation: u64,
-) -> Result<(), anyhow::Error> {
+) -> Result<RpcReply, anyhow::Error> {
     if call.vers != nfs::VERSION {
         warn!("Invalid NFS Version number {} != {}", call.vers, nfs::VERSION);
-        prog_mismatch_reply_message(xid, nfs::VERSION).serialize(output)?;
-        return Ok(());
+        let mut bytes = Vec::new();
+        prog_mismatch_reply_message(xid, nfs::VERSION).serialize(&mut bytes)?;
+        return Ok(RpcReply::Buffered(bytes));
     }
     let prog = NFSProgram::from_u32(call.proc).unwrap_or(NFSProgram::INVALID);
+    if matches!(prog, NFSProgram::NFSPROC3_WRITE) {
+        return nfsproc3_write(xid, input, context, connection_incarnation)
+            .await
+            .map(RpcReply::Write);
+    }
+    let mut bytes = Vec::new();
+    let output = &mut Cursor::new(&mut bytes);
 
     match prog {
         NFSProgram::NFSPROC3_NULL => nfsproc3_null(xid, input, output)?,
@@ -187,7 +195,6 @@ pub async fn handle_nfs(
         NFSProgram::NFSPROC3_FSSTAT => nfsproc3_fsstat(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_READDIR => nfsproc3_readdir(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_READDIRPLUS => nfsproc3_readdirplus(xid, input, output, context).await?,
-        NFSProgram::NFSPROC3_WRITE => nfsproc3_write(xid, input, output, context, connection_incarnation).await?,
         NFSProgram::NFSPROC3_CREATE => nfsproc3_create(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SETATTR => nfsproc3_setattr(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_REMOVE => nfsproc3_remove(xid, input, output, context, false).await?,
@@ -204,7 +211,7 @@ pub async fn handle_nfs(
             proc_unavail_reply_message(xid).serialize(output)?;
         },
     }
-    Ok(())
+    Ok(RpcReply::Buffered(bytes))
 }
 
 pub fn nfsproc3_null(xid: u32, _: &mut impl Read, output: &mut impl Write) -> Result<(), anyhow::Error> {
@@ -1166,20 +1173,16 @@ union WRITE3res switch (nfsstat3 status) {
 };
 
  */
-pub async fn nfsproc3_write(
+async fn nfsproc3_write(
     xid: u32,
     input: &mut std::io::Cursor<Vec<u8>>,
-    output: &mut impl Write,
     context: &RPCContext,
     connection_incarnation: u64,
-) -> Result<(), anyhow::Error> {
+) -> Result<WriteReply, anyhow::Error> {
     // if we do not have write capabilities
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
         warn!("No write capabilities.");
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3ERR_ROFS.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        return Ok(());
+        return Ok(WriteReply::nfs_error(xid, nfs::nfsstat3::NFS3ERR_ROFS)?);
     }
 
     let mut file = nfs::nfs_fh3::default();
@@ -1203,30 +1206,22 @@ pub async fn nfsproc3_write(
     debug!("nfsproc3_write({:?},...) ", xid);
     // sanity check the length
     if count > MAX_NFS_IO_BYTES {
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3ERR_INVAL.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        return Ok(());
+        return Ok(WriteReply::nfs_error(xid, nfs::nfsstat3::NFS3ERR_INVAL)?);
     }
     if length != count as usize {
-        garbage_args_reply_message(xid).serialize(output)?;
-        return Ok(());
+        return Ok(WriteReply::garbage_args(xid)?);
     }
     // sanity check the requested stability level
     let requested_stability = match stable_how::from_u32(stable) {
         Some(stability) => stability,
         None => {
-            garbage_args_reply_message(xid).serialize(output)?;
-            return Ok(());
+            return Ok(WriteReply::garbage_args(xid)?);
         },
     };
 
     let id = context.vfs.fh_to_id(&file);
     if let Err(stat) = id {
-        make_success_reply(xid).serialize(output)?;
-        stat.serialize(output)?;
-        nfs::wcc_data::default().serialize(output)?;
-        return Ok(());
+        return Ok(WriteReply::nfs_error(xid, stat)?);
     }
     let id = id.unwrap();
 
@@ -1257,40 +1252,81 @@ pub async fn nfsproc3_write(
         .vfs
         .write_owned_with_context(&write_context, &auth_from_context(context), id, offset, data)
         .await;
-    write_result(xid, count, pre_obj_attr, result, output)
+    Ok(WriteReply::from_result(xid, count, pre_obj_attr, result)?)
 }
 
-pub(crate) fn write_result(
-    xid: u32,
-    count: u32,
-    pre_obj_attr: nfs::pre_op_attr,
-    result: Result<WriteResult, nfs::nfsstat3>,
-    output: &mut impl Write,
-) -> Result<(), anyhow::Error> {
-    match result {
-        Ok(result) => {
-            debug!("write success {:?} --> {:?}", xid, result.attributes);
-            let res = WRITE3resok {
-                file_wcc: nfs::wcc_data {
-                    before: pre_obj_attr,
-                    after: nfs::post_op_attr::attributes(result.attributes),
-                },
-                count,
-                committed: result.committed,
-                verf: result.verifier,
-            };
-            make_success_reply(xid).serialize(output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(output)?;
-            res.serialize(output)?;
-        },
-        Err(stat) => {
-            error!("write error {:?} --> {:?}", xid, stat);
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-        },
+const WRITE_REPLY_PREFIX: usize = 24 + 4;
+const MAX_WRITE_REPLY: usize = WRITE_REPLY_PREFIX + (4 + 24) + (4 + 84) + 16;
+
+pub(crate) struct WriteReply {
+    bytes: [u8; MAX_WRITE_REPLY],
+    len: usize,
+}
+
+impl WriteReply {
+    pub(crate) fn from_result(
+        xid: u32,
+        count: u32,
+        before: nfs::pre_op_attr,
+        result: Result<WriteResult, nfs::nfsstat3>,
+    ) -> io::Result<Self> {
+        let result = match result {
+            Ok(result) => result,
+            Err(stat) => {
+                error!("write error {:?} --> {:?}", xid, stat);
+                return Self::nfs_error(xid, stat);
+            },
+        };
+        debug!("write success {:?} --> {:?}", xid, result.attributes);
+        let res = WRITE3resok {
+            file_wcc: nfs::wcc_data {
+                before,
+                after: nfs::post_op_attr::attributes(result.attributes),
+            },
+            count,
+            committed: result.committed,
+            verf: result.verifier,
+        };
+
+        // Accepted RPC with an empty AUTH_NULL verifier, SUCCESS, and NFS3_OK.
+        const SUCCESS: [u8; MAX_WRITE_REPLY] = {
+            let mut bytes = [0; MAX_WRITE_REPLY];
+            bytes[7] = _msg_type::REPLY as u8;
+            bytes
+        };
+        let mut bytes = SUCCESS;
+        bytes[..4].copy_from_slice(&xid.to_be_bytes());
+        let mut tail = &mut bytes[WRITE_REPLY_PREFIX..];
+        res.serialize(&mut tail)?;
+        let len = MAX_WRITE_REPLY - tail.len();
+        Ok(Self { bytes, len })
     }
-    Ok(())
+
+    fn nfs_error(xid: u32, status: nfs::nfsstat3) -> io::Result<Self> {
+        Self::encode(|output| {
+            make_success_reply(xid).serialize(output)?;
+            status.serialize(output)?;
+            nfs::wcc_data::default().serialize(output)
+        })
+    }
+
+    fn garbage_args(xid: u32) -> io::Result<Self> {
+        Self::encode(|output| garbage_args_reply_message(xid).serialize(output))
+    }
+
+    fn encode(encode: impl FnOnce(&mut &mut [u8]) -> io::Result<()>) -> io::Result<Self> {
+        let mut bytes = [0; MAX_WRITE_REPLY];
+        let mut tail = &mut bytes[..];
+        encode(&mut tail)?;
+        let len = MAX_WRITE_REPLY - tail.len();
+        Ok(Self { bytes, len })
+    }
+}
+
+impl AsRef<[u8]> for WriteReply {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
 }
 
 #[allow(non_camel_case_types)]
@@ -2372,8 +2408,7 @@ mod tests {
         let mut request = Vec::new();
         args.serialize(&mut request).unwrap();
 
-        let mut output = Vec::new();
-        nfsproc3_write(xid, &mut Cursor::new(request), &mut output, &context, incarnation)
+        let output = nfsproc3_write(xid, &mut Cursor::new(request), &context, incarnation)
             .await
             .unwrap();
 
@@ -2415,7 +2450,43 @@ mod tests {
         }
         .serialize(&mut expected)
         .unwrap();
-        assert_eq!(output, expected);
+        assert_eq!(output.as_ref(), expected);
+    }
+
+    #[test]
+    fn write_reply_matches_xdr_without_before_attributes() {
+        let xid = 0xfedc_ba98;
+        let count = 32 * 1024;
+        let attributes = ContextRecordingFs::attr(13, 1 << 35);
+        let verifier = [8, 5, 3, 2, 1, 4, 6, 7];
+        let committed = stable_how::FILE_SYNC;
+        let actual = WriteReply::from_result(
+            xid,
+            count,
+            nfs::pre_op_attr::Void,
+            Ok(WriteResult {
+                attributes,
+                committed,
+                verifier,
+            }),
+        )
+        .unwrap();
+
+        let mut expected = Vec::new();
+        make_success_reply(xid).serialize(&mut expected).unwrap();
+        nfs::nfsstat3::NFS3_OK.serialize(&mut expected).unwrap();
+        WRITE3resok {
+            file_wcc: nfs::wcc_data {
+                before: nfs::pre_op_attr::Void,
+                after: nfs::post_op_attr::attributes(attributes),
+            },
+            count,
+            committed,
+            verf: verifier,
+        }
+        .serialize(&mut expected)
+        .unwrap();
+        assert_eq!(actual.as_ref(), expected);
     }
 
     #[tokio::test]
@@ -2435,17 +2506,14 @@ mod tests {
         let mut request = Vec::new();
         args.serialize(&mut request).unwrap();
 
-        let mut output = Vec::new();
-        nfsproc3_write(xid, &mut Cursor::new(request), &mut output, &context, 1)
-            .await
-            .unwrap();
+        let output = nfsproc3_write(xid, &mut Cursor::new(request), &context, 1).await.unwrap();
 
         assert!(fs.writes.lock().unwrap().is_empty());
         assert_eq!(fs.legacy_write_calls.load(Ordering::SeqCst), 0);
 
         let mut expected = Vec::new();
         garbage_args_reply_message(xid).serialize(&mut expected).unwrap();
-        assert_eq!(output, expected);
+        assert_eq!(output.as_ref(), expected);
     }
 
     #[tokio::test]
@@ -2462,10 +2530,7 @@ mod tests {
         let mut request = Vec::new();
         args.serialize(&mut request).unwrap();
         request.pop();
-        let mut output = Vec::new();
-        assert!(nfsproc3_write(3, &mut Cursor::new(request), &mut output, &context, 1)
-            .await
-            .is_err());
+        assert!(nfsproc3_write(3, &mut Cursor::new(request), &context, 1).await.is_err());
         assert!(fs.writes.lock().unwrap().is_empty());
     }
 

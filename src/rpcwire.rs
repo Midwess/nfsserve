@@ -1,10 +1,11 @@
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 
 use anyhow::anyhow;
 use num_traits::FromPrimitive;
 use tracing::{debug, error, trace, warn};
 
 use crate::context::RPCContext;
+use crate::nfs_handlers::WriteReply;
 use crate::rpc::*;
 use crate::vfs::{AuthContext, RpcRequestContext, VFSCapabilities, WriteBody, WriteRequestContext};
 use crate::xdr::*;
@@ -19,13 +20,27 @@ const NFS_METADATA_PROGRAM: u32 = 200024;
 const NFS_WRITE_PROCEDURE: u32 = 7;
 const NFS_COMMIT_PROCEDURE: u32 = 21;
 
+pub(crate) enum RpcReply {
+    Buffered(Vec<u8>),
+    Write(WriteReply),
+}
+
+impl AsRef<[u8]> for RpcReply {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Buffered(bytes) => bytes,
+            Self::Write(reply) => reply.as_ref(),
+        }
+    }
+}
+
 pub(crate) async fn try_stream_write(
     prefix: &[u8],
     count: u32,
     body: &mut dyn WriteBody,
     context: &RPCContext,
     connection_incarnation: u64,
-) -> anyhow::Result<Option<Vec<u8>>> {
+) -> anyhow::Result<Option<WriteReply>> {
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
         return Ok(None);
     }
@@ -88,17 +103,14 @@ pub(crate) async fn try_stream_write(
     let Some(result) = context.vfs.write_streamed(&write, &auth, id, offset, body).await? else {
         return Ok(None);
     };
-    let mut reply = Vec::new();
-    nfs_handlers::write_result(message.xid, count, before, result, &mut reply)?;
-    Ok(Some(reply))
+    Ok(Some(WriteReply::from_result(message.xid, count, before, result)?))
 }
 
 pub(crate) async fn handle_rpc(
     input: &mut Cursor<Vec<u8>>,
-    output: &mut impl Write,
     mut context: RPCContext,
     connection_incarnation: u64,
-) -> Result<bool, anyhow::Error> {
+) -> Result<Option<RpcReply>, anyhow::Error> {
     let mut recv = rpc_msg::default();
     recv.deserialize(input)?;
     let xid = recv.xid;
@@ -110,8 +122,9 @@ pub(crate) async fn handle_rpc(
         }
         if call.rpcvers != 2 {
             warn!("Invalid RPC version {} != 2", call.rpcvers);
-            rpc_vers_mismatch(xid).serialize(output)?;
-            return Ok(true);
+            let mut output = Vec::new();
+            rpc_vers_mismatch(xid).serialize(&mut output)?;
+            return Ok(Some(RpcReply::Buffered(output)));
         }
 
         // Contextual NFS WRITE implementations own replay and collision
@@ -131,36 +144,35 @@ pub(crate) async fn handle_rpc(
             // This is a retransmission
             // Drop the message and return
             debug!("Retransmission detected, xid: {}, client_addr: {}, call: {:?}", xid, context.client_addr, call);
-            return Ok(false);
+            return Ok(None);
         }
 
-        let res = {
-            if call.prog == nfs::PROGRAM {
-                nfs_handlers::handle_nfs(xid, call, input, output, &context, connection_incarnation).await
-            } else if call.prog == portmap::PROGRAM {
-                portmap_handlers::handle_portmap(xid, call, input, output, &context)
-            } else if call.prog == mount::PROGRAM {
-                mount_handlers::handle_mount(xid, call, input, output, &context).await
-            } else if call.prog == NFS_ACL_PROGRAM
-                || call.prog == NFS_ID_MAP_PROGRAM
-                || call.prog == NFS_METADATA_PROGRAM
-            {
-                trace!("ignoring NFS_ACL packet");
-                prog_unavail_reply_message(xid).serialize(output)?;
-                Ok(())
-            } else {
-                warn!("Unknown RPC Program number {} != {}", call.prog, nfs::PROGRAM);
-                prog_unavail_reply_message(xid).serialize(output)?;
-                Ok(())
-            }
-        }
-        .map(|_| true);
+        let result = if call.prog == nfs::PROGRAM {
+            nfs_handlers::handle_nfs(xid, call, input, &context, connection_incarnation).await
+        } else {
+            let mut bytes = Vec::new();
+            let output = &mut Cursor::new(&mut bytes);
+            let result = match call.prog {
+                portmap::PROGRAM => portmap_handlers::handle_portmap(xid, call, input, output, &context),
+                mount::PROGRAM => mount_handlers::handle_mount(xid, call, input, output, &context).await,
+                program => {
+                    if matches!(program, NFS_ACL_PROGRAM | NFS_ID_MAP_PROGRAM | NFS_METADATA_PROGRAM) {
+                        trace!("ignoring NFS_ACL packet");
+                    } else {
+                        warn!("Unknown RPC Program number {} != {}", program, nfs::PROGRAM);
+                    }
+                    prog_unavail_reply_message(xid).serialize(output)?;
+                    Ok(())
+                },
+            };
+            result.map(|_| RpcReply::Buffered(bytes))
+        };
         if tracked_by_rpc {
             context
                 .transaction_tracker
                 .mark_processed(connection_incarnation, xid, &context.client_addr);
         }
-        res
+        result.map(Some)
     } else {
         error!("Unexpectedly received a Reply instead of a Call");
         Err(anyhow!("Bad RPC Call format"))
