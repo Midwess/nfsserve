@@ -1234,7 +1234,7 @@ pub async fn nfsproc3_write(
 
     match context
         .vfs
-        .write_with_context(&write_context, &auth_from_context(context), id, args.offset, &args.data)
+        .write_owned_with_context(&write_context, &auth_from_context(context), id, args.offset, args.data)
         .await
     {
         Ok(result) => {

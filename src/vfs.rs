@@ -437,6 +437,19 @@ pub trait NFSFileSystem: Sync {
         })
     }
 
+    /// Writes an owned RPC payload. Backends that queue data can take ownership
+    /// without copying; existing implementations keep the borrowed write hook.
+    async fn write_owned_with_context(
+        &self,
+        context: &WriteRequestContext,
+        auth: &AuthContext,
+        id: fileid3,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<WriteResult, nfsstat3> {
+        self.write_with_context(context, auth, id, offset, &data).await
+    }
+
     /// Creates a file with the following attributes.
     /// If not supported due to readonly file system
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
