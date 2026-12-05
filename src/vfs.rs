@@ -183,9 +183,80 @@ pub trait NFSFileSystem: Sync {
     /// This method should be fast as it is used very frequently.
     async fn getattr(&self, auth: &AuthContext, id: fileid3) -> Result<fattr3, nfsstat3>;
 
+    /// Attributes that can be attached to another operation's reply. A backend
+    /// may omit them when obtaining them would need a separate remote request.
+    async fn reply_attributes(&self, auth: &AuthContext, id: fileid3) -> Option<fattr3> {
+        self.getattr(auth, id).await.ok()
+    }
+
+    /// Looks up a name and returns any child attributes obtained by that lookup.
+    async fn lookup_with_attributes(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+    ) -> Result<(fileid3, Option<fattr3>), nfsstat3> {
+        let id = self.lookup(auth, dir, name).await?;
+        Ok((id, self.reply_attributes(auth, id).await))
+    }
+
     /// Sets the attributes of an id
     /// this should return Err(nfsstat3::NFS3ERR_ROFS) if readonly
     async fn setattr(&self, auth: &AuthContext, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3>;
+
+    /// Checks the optional change-time guard and returns the resulting WCC.
+    /// Backends with atomic metadata mutations should override this method.
+    async fn setattr_with_wcc(
+        &self,
+        auth: &AuthContext,
+        id: fileid3,
+        setattr: sattr3,
+        guard: Option<nfstime3>,
+    ) -> (nfsstat3, wcc_data) {
+        let before = match self.getattr(auth, id).await {
+            Ok(value) => value,
+            Err(status) => return (status, wcc_data::default()),
+        };
+        let mut wcc = wcc_data {
+            before: pre_op_attr::attributes(wcc_attr {
+                size: before.size,
+                mtime: before.mtime,
+                ctime: before.ctime,
+            }),
+            after: post_op_attr::Void,
+        };
+        if guard.is_some_and(|time| time.seconds != before.ctime.seconds || time.nseconds != before.ctime.nseconds) {
+            wcc.after = post_op_attr::attributes(before);
+            return (nfsstat3::NFS3ERR_NOT_SYNC, wcc);
+        }
+        match self.setattr(auth, id, setattr).await {
+            Ok(after) => {
+                wcc.after = post_op_attr::attributes(after);
+                (nfsstat3::NFS3_OK, wcc)
+            },
+            Err(status) => (status, wcc),
+        }
+    }
+
+    /// Creates a file only if the name is absent. Backends with atomic checks
+    /// can implement this as the same operation as `create`.
+    async fn create_guarded(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+        attributes: sattr3,
+    ) -> Result<(fileid3, fattr3), nfsstat3> {
+        if self.lookup(auth, dir, name).await.is_ok() {
+            return Err(nfsstat3::NFS3ERR_EXIST);
+        }
+        self.create(auth, dir, name, attributes).await
+    }
+
+    /// Removes a directory. The default preserves the legacy shared hook.
+    async fn rmdir(&self, auth: &AuthContext, dir: fileid3, name: &filename3) -> Result<(), nfsstat3> {
+        self.remove(auth, dir, name).await
+    }
 
     /// Reads the contents of a file returning (bytes, EOF)
     /// Note that offset/count may go past the end of the file and that

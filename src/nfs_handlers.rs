@@ -188,8 +188,8 @@ pub async fn handle_nfs(
         NFSProgram::NFSPROC3_WRITE => nfsproc3_write(xid, input, output, context, connection_incarnation).await?,
         NFSProgram::NFSPROC3_CREATE => nfsproc3_create(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SETATTR => nfsproc3_setattr(xid, input, output, context).await?,
-        NFSProgram::NFSPROC3_REMOVE => nfsproc3_remove(xid, input, output, context).await?,
-        NFSProgram::NFSPROC3_RMDIR => nfsproc3_remove(xid, input, output, context).await?,
+        NFSProgram::NFSPROC3_REMOVE => nfsproc3_remove(xid, input, output, context, false).await?,
+        NFSProgram::NFSPROC3_RMDIR => nfsproc3_remove(xid, input, output, context, true).await?,
         NFSProgram::NFSPROC3_RENAME => nfsproc3_rename(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_MKDIR => nfsproc3_mkdir(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_SYMLINK => nfsproc3_symlink(xid, input, output, context).await?,
@@ -308,16 +308,17 @@ pub async fn nfsproc3_lookup(
     }
     let dirid = dirid.unwrap();
 
-    let dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
-    match context.vfs.lookup(&auth_from_context(context), dirid, &dirops.name).await {
-        Ok(fid) => {
-            let obj_attr = match context.vfs.getattr(&auth_from_context(context), fid).await {
-                Ok(v) => nfs::post_op_attr::attributes(v),
-                Err(_) => nfs::post_op_attr::Void,
-            };
+    match context
+        .vfs
+        .lookup_with_attributes(&auth_from_context(context), dirid, &dirops.name)
+        .await
+    {
+        Ok((fid, attributes)) => {
+            let obj_attr = attributes.map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes);
 
             debug!("lookup success {:?} --> {:?}", xid, obj_attr);
             make_success_reply(xid).serialize(output)?;
@@ -406,9 +407,9 @@ pub async fn nfsproc3_read(
     }
     let id = id.unwrap();
 
-    let obj_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let obj_attr = match context.vfs.reply_attributes(&auth_from_context(context), id).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     match context.vfs.read(&auth_from_context(context), id, args.offset, args.count).await {
         Ok((bytes, eof)) => {
@@ -826,14 +827,14 @@ pub async fn nfsproc3_readdirplus(
         return Ok(());
     }
     let dirid = dirid.unwrap();
-    let dir_attr_maybe = context.vfs.getattr(&auth_from_context(context), dirid).await;
+    let dir_attr_maybe = context.vfs.reply_attributes(&auth_from_context(context), dirid).await;
 
     let dir_attr = match dir_attr_maybe {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
 
-    let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
+    let dirversion = if let Some(ref dir_attr) = dir_attr_maybe {
         let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
         cvf_version.to_be_bytes()
     } else {
@@ -1017,14 +1018,14 @@ pub async fn nfsproc3_readdir(
         return Ok(());
     }
     let dirid = dirid.unwrap();
-    let dir_attr_maybe = context.vfs.getattr(&auth_from_context(context), dirid).await;
+    let dir_attr_maybe = context.vfs.reply_attributes(&auth_from_context(context), dirid).await;
 
     let dir_attr = match dir_attr_maybe {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
 
-    let dirversion = if let Ok(ref dir_attr) = dir_attr_maybe {
+    let dirversion = if let Some(ref dir_attr) = dir_attr_maybe {
         let cvf_version = (dir_attr.mtime.seconds as u64) << 32 | (dir_attr.mtime.nseconds as u64);
         cvf_version.to_be_bytes()
     } else {
@@ -1210,8 +1211,8 @@ pub async fn nfsproc3_write(
     let id = id.unwrap();
 
     // get the object attributes before the write
-    let pre_obj_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => {
+    let pre_obj_attr = match context.vfs.reply_attributes(&auth_from_context(context), id).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1219,7 +1220,7 @@ pub async fn nfsproc3_write(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(_) => nfs::pre_op_attr::Void,
+        None => nfs::pre_op_attr::Void,
     };
 
     let write_context = WriteRequestContext {
@@ -1342,8 +1343,8 @@ pub async fn nfsproc3_commit(
     let id = id.unwrap();
 
     // Get pre-operation attributes
-    let pre_obj_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => {
+    let pre_obj_attr = match context.vfs.reply_attributes(&auth_from_context(context), id).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1351,7 +1352,7 @@ pub async fn nfsproc3_commit(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(_) => nfs::pre_op_attr::Void,
+        None => nfs::pre_op_attr::Void,
     };
 
     let commit_context = CommitRequestContext {
@@ -1371,9 +1372,9 @@ pub async fn nfsproc3_commit(
             debug!("commit success {:?}", xid);
 
             // Get post-operation attributes
-            let post_obj_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-                Ok(v) => nfs::post_op_attr::attributes(v),
-                Err(_) => nfs::post_op_attr::Void,
+            let post_obj_attr = match context.vfs.reply_attributes(&auth_from_context(context), id).await {
+                Some(v) => nfs::post_op_attr::attributes(v),
+                None => nfs::post_op_attr::Void,
             };
 
             let file_wcc = nfs::wcc_data {
@@ -1487,8 +1488,8 @@ pub async fn nfsproc3_create(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => {
+    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1496,13 +1497,7 @@ pub async fn nfsproc3_create(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
     let mut target_attributes = nfs::sattr3::default();
 
@@ -1514,29 +1509,6 @@ pub async fn nfsproc3_create(
         createmode3::GUARDED => {
             target_attributes.deserialize(input)?;
             debug!("create guarded {:?}", target_attributes);
-            if context
-                .vfs
-                .lookup(&auth_from_context(context), dirid, &dirops.name)
-                .await
-                .is_ok()
-            {
-                // file exists. Fail with NFS3ERR_EXIST.
-                // Re-read dir attributes
-                // for post op attr
-                let post_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-                    Ok(v) => nfs::post_op_attr::attributes(v),
-                    Err(_) => nfs::post_op_attr::Void,
-                };
-
-                make_success_reply(xid).serialize(output)?;
-                nfs::nfsstat3::NFS3ERR_EXIST.serialize(output)?;
-                nfs::wcc_data {
-                    before: pre_dir_attr,
-                    after: post_dir_attr,
-                }
-                .serialize(output)?;
-                return Ok(());
-            }
         },
         createmode3::EXCLUSIVE => {
             debug!("create exclusive");
@@ -1556,10 +1528,12 @@ pub async fn nfsproc3_create(
         postopattr = nfs::post_op_attr::Void;
     } else {
         // create!
-        let res = context
-            .vfs
-            .create(&auth_from_context(context), dirid, &dirops.name, target_attributes)
-            .await;
+        let auth = auth_from_context(context);
+        let res = if matches!(createhow, createmode3::GUARDED) {
+            context.vfs.create_guarded(&auth, dirid, &dirops.name, target_attributes).await
+        } else {
+            context.vfs.create(&auth, dirid, &dirops.name, target_attributes).await
+        };
         fid = res.map(|x| x.0);
         postopattr = if let Ok((_, fattr)) = res {
             nfs::post_op_attr::attributes(fattr)
@@ -1569,9 +1543,9 @@ pub async fn nfsproc3_create(
     }
 
     // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     let wcc_res = nfs::wcc_data {
         before: pre_dir_attr,
@@ -1677,55 +1651,17 @@ pub async fn nfsproc3_setattr(
     }
     let id = id.unwrap();
 
-    let ctime;
-
-    let pre_op_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            ctime = v.ctime;
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        Err(stat) => {
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+    let guard = match args.guard {
+        sattrguard3::Void => None,
+        sattrguard3::obj_ctime(time) => Some(time),
     };
-    // handle the guard
-    match args.guard {
-        sattrguard3::Void => {},
-        sattrguard3::obj_ctime(c) => {
-            if c.seconds != ctime.seconds || c.nseconds != ctime.nseconds {
-                make_success_reply(xid).serialize(output)?;
-                nfs::nfsstat3::NFS3ERR_NOT_SYNC.serialize(output)?;
-                nfs::wcc_data::default().serialize(output)?;
-            }
-        },
-    }
-
-    match context.vfs.setattr(&auth_from_context(context), id, args.new_attribute).await {
-        Ok(post_op_attr) => {
-            debug!(" setattr success {:?} --> {:?}", xid, post_op_attr);
-            let wcc_res = nfs::wcc_data {
-                before: pre_op_attr,
-                after: nfs::post_op_attr::attributes(post_op_attr),
-            };
-            make_success_reply(xid).serialize(output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(output)?;
-            wcc_res.serialize(output)?;
-        },
-        Err(stat) => {
-            error!("setattr error {:?} --> {:?}", xid, stat);
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-        },
-    }
+    let (status, wcc) = context
+        .vfs
+        .setattr_with_wcc(&auth_from_context(context), id, args.new_attribute, guard)
+        .await;
+    make_success_reply(xid).serialize(output)?;
+    status.serialize(output)?;
+    wcc.serialize(output)?;
     Ok(())
 }
 
@@ -1759,6 +1695,7 @@ pub async fn nfsproc3_remove(
     input: &mut impl Read,
     output: &mut impl Write,
     context: &RPCContext,
+    directory: bool,
 ) -> Result<(), anyhow::Error> {
     // if we do not have write capabilities
     if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
@@ -1787,8 +1724,8 @@ pub async fn nfsproc3_remove(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => {
+    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1796,22 +1733,21 @@ pub async fn nfsproc3_remove(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
 
     // delete!
-    let res = context.vfs.remove(&auth_from_context(context), dirid, &dirops.name).await;
+    let auth = auth_from_context(context);
+    let res = if directory {
+        context.vfs.rmdir(&auth, dirid, &dirops.name).await
+    } else {
+        context.vfs.remove(&auth, dirid, &dirops.name).await
+    };
 
     // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     let wcc_res = nfs::wcc_data {
         before: pre_dir_attr,
@@ -1875,6 +1811,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         nfs::nfsstat3::NFS3ERR_ROFS.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         return Ok(());
     }
 
@@ -1892,6 +1829,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
     }
@@ -1903,6 +1841,7 @@ pub async fn nfsproc3_rename(
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
+        nfs::wcc_data::default().serialize(output)?;
         error!("Directory does not exist");
         return Ok(());
     }
@@ -1912,8 +1851,8 @@ pub async fn nfsproc3_rename(
     let to_dirid = to_dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_from_dir_attr = match context.vfs.getattr(&auth_from_context(context), from_dirid).await {
-        Ok(v) => {
+    let pre_from_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), from_dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1921,18 +1860,12 @@ pub async fn nfsproc3_rename(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
 
     // get the object attributes before the write
-    let pre_to_dir_attr = match context.vfs.getattr(&auth_from_context(context), to_dirid).await {
-        Ok(v) => {
+    let pre_to_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), to_dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -1940,13 +1873,7 @@ pub async fn nfsproc3_rename(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
 
     // rename!
@@ -1956,13 +1883,13 @@ pub async fn nfsproc3_rename(
         .await;
 
     // Re-read dir attributes for post op attr
-    let post_from_dir_attr = match context.vfs.getattr(&auth_from_context(context), from_dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_from_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), from_dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
-    let post_to_dir_attr = match context.vfs.getattr(&auth_from_context(context), to_dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_to_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), to_dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     let from_wcc_res = nfs::wcc_data {
         before: pre_from_dir_attr,
@@ -2064,8 +1991,8 @@ pub async fn nfsproc3_mkdir(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => {
+    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -2073,13 +2000,7 @@ pub async fn nfsproc3_mkdir(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
 
     let res = context
@@ -2088,9 +2009,9 @@ pub async fn nfsproc3_mkdir(
         .await;
 
     // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     let wcc_res = nfs::wcc_data {
         before: pre_dir_attr,
@@ -2193,8 +2114,8 @@ pub async fn nfsproc3_symlink(
     let dirid = dirid.unwrap();
 
     // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => {
+    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => {
             let wccattr = nfs::wcc_attr {
                 size: v.size,
                 mtime: v.mtime,
@@ -2202,13 +2123,7 @@ pub async fn nfsproc3_symlink(
             };
             nfs::pre_op_attr::attributes(wccattr)
         },
-        Err(stat) => {
-            error!("Cannot stat directory");
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::wcc_data::default().serialize(output)?;
-            return Ok(());
-        },
+        None => nfs::pre_op_attr::Void,
     };
 
     let res = context
@@ -2223,9 +2138,9 @@ pub async fn nfsproc3_symlink(
         .await;
 
     // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.getattr(&auth_from_context(context), dirid).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
+    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
+        Some(v) => nfs::post_op_attr::attributes(v),
+        None => nfs::post_op_attr::Void,
     };
     let wcc_res = nfs::wcc_data {
         before: pre_dir_attr,
@@ -2297,16 +2212,11 @@ pub async fn nfsproc3_readlink(
         return Ok(());
     }
     let id = id.unwrap();
-    // if the id does not exist, we fail
-    let symlink_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(stat) => {
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            nfs::post_op_attr::Void.serialize(output)?;
-            return Ok(());
-        },
-    };
+    let symlink_attr = context
+        .vfs
+        .reply_attributes(&auth_from_context(context), id)
+        .await
+        .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes);
     match context.vfs.readlink(&auth_from_context(context), id).await {
         Ok(path) => {
             debug!(" {:?} --> {:?}", xid, path);
@@ -2358,9 +2268,8 @@ pub async fn nfsproc3_mknod<W: Write>(
     // Get pre-operation attributes for parent directory
     let pre_op_attr = context
         .vfs
-        .getattr(&auth_from_context(context), parent_id)
+        .reply_attributes(&auth_from_context(context), parent_id)
         .await
-        .ok()
         .map(|attr| {
             nfs::pre_op_attr::attributes(nfs::wcc_attr {
                 size: attr.size,
@@ -2374,9 +2283,8 @@ pub async fn nfsproc3_mknod<W: Write>(
     let get_post_op_attr = || async {
         context
             .vfs
-            .getattr(&auth_from_context(context), parent_id)
+            .reply_attributes(&auth_from_context(context), parent_id)
             .await
-            .ok()
             .map(nfs::post_op_attr::attributes)
             .unwrap_or(nfs::post_op_attr::Void)
     };
@@ -2479,17 +2387,15 @@ pub async fn nfsproc3_link<W: Write>(
     // Get pre-operation attributes
     let file_pre_attr = context
         .vfs
-        .getattr(&auth_from_context(context), file_id)
+        .reply_attributes(&auth_from_context(context), file_id)
         .await
-        .ok()
         .map(nfs::post_op_attr::attributes)
         .unwrap_or(nfs::post_op_attr::Void);
 
     let linkdir_pre_attr = context
         .vfs
-        .getattr(&auth_from_context(context), link_dir_id)
+        .reply_attributes(&auth_from_context(context), link_dir_id)
         .await
-        .ok()
         .map(|attr| {
             nfs::pre_op_attr::attributes(nfs::wcc_attr {
                 size: attr.size,
@@ -2503,9 +2409,8 @@ pub async fn nfsproc3_link<W: Write>(
     let get_file_post_attr = || async {
         context
             .vfs
-            .getattr(&auth_from_context(context), file_id)
+            .reply_attributes(&auth_from_context(context), file_id)
             .await
-            .ok()
             .map(nfs::post_op_attr::attributes)
             .unwrap_or(nfs::post_op_attr::Void)
     };
@@ -2513,9 +2418,8 @@ pub async fn nfsproc3_link<W: Write>(
     let get_linkdir_post_attr = || async {
         context
             .vfs
-            .getattr(&auth_from_context(context), link_dir_id)
+            .reply_attributes(&auth_from_context(context), link_dir_id)
             .await
-            .ok()
             .map(nfs::post_op_attr::attributes)
             .unwrap_or(nfs::post_op_attr::Void)
     };
