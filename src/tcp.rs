@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::io;
-use std::io::Cursor;
+use std::io::{Cursor, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use futures::stream::{self, FuturesUnordered};
 use futures::StreamExt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::tcp::OwnedReadHalf;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -19,9 +20,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
 
 use crate::context::RPCContext;
-use crate::rpcwire::handle_rpc;
+use crate::rpcwire::{handle_rpc, try_stream_write};
 use crate::transaction_tracker::TransactionTracker;
-use crate::vfs::NFSFileSystem;
+use crate::vfs::{NFSFileSystem, WriteBody};
 
 // Bound both sides of an RPC for its full wire lifetime. These are wire-byte
 // credits, not an RSS limit: XDR and VFS decoding can create additional owned
@@ -78,8 +79,59 @@ struct AdmissionCredit {
 }
 
 struct AdmittedRecord {
-    bytes: Vec<u8>,
+    record: Record,
     credit: AdmissionCredit,
+}
+
+enum Record {
+    Request(Vec<u8>),
+    Reply(Vec<u8>),
+}
+
+struct SocketBody<'a> {
+    socket: &'a OwnedReadHalf,
+    remaining: usize,
+    idle_timeout: Duration,
+}
+
+#[async_trait]
+impl WriteBody for SocketBody<'_> {
+    async fn readable(&mut self) -> io::Result<()> {
+        tokio::time::timeout(self.idle_timeout, self.socket.readable()).await?
+    }
+
+    fn try_read_vectored(&mut self, slices: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let length = slices.iter().try_fold(0usize, |length, slice| length.checked_add(slice.len()));
+        if length != Some(self.remaining) || self.remaining == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid WRITE body buffers"));
+        }
+        let count = self.socket.try_read_vectored(slices)?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed during WRITE payload"));
+        }
+        self.remaining -= count;
+        Ok(count)
+    }
+}
+
+type SocketReader<R> = fn(&R) -> &OwnedReadHalf;
+
+struct Streaming<'a, R> {
+    socket: SocketReader<R>,
+    context: &'a RPCContext,
+    incarnation: u64,
+}
+
+impl<R> Streaming<'_, R> {
+    fn prefix(&self, marker: u32, length: usize) -> Option<(usize, usize)> {
+        let payload = self.context.vfs.streamed_write_size()?;
+        let prefix = length.checked_sub(payload)?;
+        (marker >> 31 == 1
+            && (1..=crate::nfs_handlers::MAX_NFS_IO_BYTES as usize).contains(&payload)
+            && payload % 4 == 0
+            && (40..=1024).contains(&prefix))
+        .then_some((prefix, payload))
+    }
 }
 
 type RpcFuture = Pin<Box<dyn Future<Output = (anyhow::Result<Option<Vec<u8>>>, AdmissionCredit)> + Send>>;
@@ -113,7 +165,7 @@ async fn process_socket(
 ) -> Result<(), anyhow::Error> {
     let _ = socket.set_nodelay(true);
     let (reader, writer) = socket.into_split();
-    process_stream(reader, writer, context, shutdown, limits, global_budget).await
+    process_stream_inner(reader, writer, context, shutdown, limits, global_budget, Some(|reader| reader)).await
 }
 
 async fn read_with_idle_timeout<R: AsyncRead + Unpin>(
@@ -203,15 +255,16 @@ async fn read_first_marker<R: AsyncRead + Unpin>(reader: &mut R, idle_timeout: D
     Ok(Some(u32::from_be_bytes(marker)))
 }
 
-async fn read_admitted_record<R: AsyncRead + Unpin>(
+async fn read_record<R: AsyncRead + Unpin + Sync>(
     reader: &mut R,
     limits: TransportLimits,
     connection_budget: Arc<Semaphore>,
     global_budget: Arc<Semaphore>,
+    streaming: Option<Streaming<'_, R>>,
 ) -> anyhow::Result<Option<AdmittedRecord>> {
     tokio::time::timeout(
         limits.record_assembly_timeout,
-        read_admitted_record_inner(reader, limits, connection_budget, global_budget),
+        read_admitted_record_inner(reader, limits, connection_budget, global_budget, streaming),
     )
     .await
     .map_err(|_| anyhow::anyhow!("RPC record assembly timeout"))?
@@ -222,6 +275,7 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
     limits: TransportLimits,
     connection_budget: Arc<Semaphore>,
     global_budget: Arc<Semaphore>,
+    streaming: Option<Streaming<'_, R>>,
 ) -> anyhow::Result<Option<AdmittedRecord>> {
     let Some(mut marker) = read_first_marker(reader, limits.header_idle_timeout).await? else {
         return Ok(None);
@@ -245,6 +299,27 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
         _global: global,
     };
     let mut record = Vec::new();
+    if let Some((streaming, (prefix, payload))) =
+        streaming.and_then(|streaming| streaming.prefix(marker, first_length).map(|sizes| (streaming, sizes)))
+    {
+        record.resize(prefix, 0);
+        read_exact_with_idle_timeout(reader, &mut record, limits.fragment_idle_timeout, "RPC WRITE prefix").await?;
+        let mut body = SocketBody {
+            socket: (streaming.socket)(reader),
+            remaining: payload,
+            idle_timeout: limits.fragment_idle_timeout,
+        };
+        match try_stream_write(&record, payload as u32, &mut body, streaming.context, streaming.incarnation).await? {
+            Some(reply) if body.remaining == 0 => {
+                return Ok(Some(AdmittedRecord {
+                    record: Record::Reply(reply),
+                    credit,
+                }))
+            },
+            None if body.remaining == payload => marker = (1 << 31) | payload as u32,
+            _ => return Err(anyhow::anyhow!("streamed WRITE did not consume its full body")),
+        }
+    }
 
     loop {
         let is_last = marker & (1 << 31) != 0;
@@ -273,7 +348,10 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
             }
         }
         if is_last {
-            return Ok(Some(AdmittedRecord { bytes: record, credit }));
+            return Ok(Some(AdmittedRecord {
+                record: Record::Request(record),
+                credit,
+            }));
         }
         let mut next_marker = [0_u8; 4];
         read_exact_with_idle_timeout(reader, &mut next_marker, limits.header_idle_timeout, "RPC record header").await?;
@@ -292,16 +370,17 @@ async fn process_record(
     Ok(should_reply.then_some(output))
 }
 
-async fn process_stream<R, W>(
+async fn process_stream_inner<R, W>(
     reader: R,
     writer: W,
     context: RPCContext,
     shutdown: CancellationToken,
     limits: TransportLimits,
     global_budget: Arc<Semaphore>,
+    socket_reader: Option<SocketReader<R>>,
 ) -> anyhow::Result<()>
 where
-    R: AsyncRead + Unpin,
+    R: AsyncRead + Unpin + Sync,
     W: AsyncWrite + Unpin,
 {
     assert!(limits.max_inflight_requests > 0);
@@ -314,20 +393,27 @@ where
     // Keep read and write progress independently pollable. With one coupled
     // socket loop, waiting for input-buffer space can prevent replies from
     // draining and deadlock a bounded reply channel.
-    let mut commands = Box::pin(stream::unfold((reader, false), move |(mut reader, stopped)| {
-        let connection_budget = Arc::clone(&command_connection_budget);
-        let global_budget = Arc::clone(&command_global_budget);
-        async move {
-            if stopped {
-                return None;
+    let stream_context = context.clone();
+    let mut commands =
+        Box::pin(stream::unfold((reader, stream_context, false), move |(mut reader, stream_context, stopped)| {
+            let connection_budget = Arc::clone(&command_connection_budget);
+            let global_budget = Arc::clone(&command_global_budget);
+            async move {
+                if stopped {
+                    return None;
+                }
+                let streaming = socket_reader.map(|socket| Streaming {
+                    socket,
+                    context: &stream_context,
+                    incarnation: connection_incarnation,
+                });
+                match read_record(&mut reader, limits, connection_budget, global_budget, streaming).await {
+                    Ok(None) => None,
+                    Ok(Some(record)) => Some((Ok(record), (reader, stream_context, false))),
+                    Err(error) => Some((Err(error), (reader, stream_context, true))),
+                }
             }
-            match read_admitted_record(&mut reader, limits, connection_budget, global_budget).await {
-                Ok(None) => None,
-                Ok(Some(record)) => Some((Ok(record), (reader, false))),
-                Err(error) => Some((Err(error), (reader, true))),
-            }
-        }
-    }));
+        }));
     let (reply_tx, reply_rx) = mpsc::channel::<Reply>(limits.max_inflight_requests);
     let reply_limit = limits.max_record_bytes;
     let reply_idle_timeout = limits.reply_idle_timeout;
@@ -403,21 +489,46 @@ where
                         terminal_error.get_or_insert(error);
                     }
                     Some(Ok(record)) => {
-                        let record_context = context.clone();
-                        inflight.push(Box::pin(async move {
-                            let result = process_record(
-                                record.bytes,
-                                record_context,
-                                connection_incarnation,
-                            )
-                            .await;
-                            (result, record.credit)
-                        }));
+                        match record.record {
+                            Record::Request(bytes) => {
+                                let record_context = context.clone();
+                                inflight.push(Box::pin(async move {
+                                    let result = process_record(bytes, record_context, connection_incarnation).await;
+                                    (result, record.credit)
+                                }));
+                            }
+                            Record::Reply(reply) => {
+                                unwritten += 1;
+                                assert!(reply_tx.try_send((reply, record.credit)).is_ok());
+                            }
+                        }
                     }
                 }
             }
         }
     }
+}
+
+#[cfg(test)]
+async fn process_stream<R: AsyncRead + Unpin + Sync, W: AsyncWrite + Unpin>(
+    reader: R,
+    writer: W,
+    context: RPCContext,
+    shutdown: CancellationToken,
+    limits: TransportLimits,
+    global_budget: Arc<Semaphore>,
+) -> anyhow::Result<()> {
+    process_stream_inner(reader, writer, context, shutdown, limits, global_budget, None).await
+}
+
+#[cfg(test)]
+async fn read_admitted_record<R: AsyncRead + Unpin + Sync>(
+    reader: &mut R,
+    limits: TransportLimits,
+    connection_budget: Arc<Semaphore>,
+    global_budget: Arc<Semaphore>,
+) -> anyhow::Result<Option<AdmittedRecord>> {
+    read_record(reader, limits, connection_budget, global_budget, None).await
 }
 
 #[async_trait]

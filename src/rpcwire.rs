@@ -1,10 +1,12 @@
 use std::io::{Cursor, Write};
 
 use anyhow::anyhow;
+use num_traits::FromPrimitive;
 use tracing::{debug, error, trace, warn};
 
 use crate::context::RPCContext;
 use crate::rpc::*;
+use crate::vfs::{AuthContext, RpcRequestContext, VFSCapabilities, WriteBody, WriteRequestContext};
 use crate::xdr::*;
 use crate::{mount, mount_handlers, nfs, nfs_handlers, portmap, portmap_handlers};
 
@@ -16,6 +18,80 @@ const NFS_ID_MAP_PROGRAM: u32 = 100270;
 const NFS_METADATA_PROGRAM: u32 = 200024;
 const NFS_WRITE_PROCEDURE: u32 = 7;
 const NFS_COMMIT_PROCEDURE: u32 = 21;
+
+pub(crate) async fn try_stream_write(
+    prefix: &[u8],
+    count: u32,
+    body: &mut dyn WriteBody,
+    context: &RPCContext,
+    connection_incarnation: u64,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
+        return Ok(None);
+    }
+    let mut input = Cursor::new(prefix);
+    let mut message = rpc_msg::default();
+    if message.deserialize(&mut input).is_err() {
+        return Ok(None);
+    }
+    let rpc_body::CALL(call) = message.body else {
+        return Ok(None);
+    };
+    if call.rpcvers != 2 || call.prog != nfs::PROGRAM || call.vers != nfs::VERSION || call.proc != NFS_WRITE_PROCEDURE {
+        return Ok(None);
+    }
+    let mut file = nfs::nfs_fh3::default();
+    let (mut offset, mut requested, mut stable, mut length) = (0u64, 0u32, 0u32, 0u32);
+    if file.deserialize(&mut input).is_err()
+        || offset.deserialize(&mut input).is_err()
+        || requested.deserialize(&mut input).is_err()
+        || stable.deserialize(&mut input).is_err()
+        || length.deserialize(&mut input).is_err()
+        || requested != count
+        || length != count
+        || input.position() != prefix.len() as u64
+    {
+        return Ok(None);
+    }
+    let Some(requested_stability) = nfs::stable_how::from_u32(stable) else {
+        return Ok(None);
+    };
+    let Ok(id) = context.vfs.fh_to_id(&file) else {
+        return Ok(None);
+    };
+    let mut auth = context.auth.clone();
+    if let auth_flavor::AUTH_UNIX = call.cred.flavor {
+        if auth.deserialize(&mut Cursor::new(&call.cred.body)).is_err() {
+            return Ok(None);
+        }
+    }
+    let auth = AuthContext::from_rpc_auth(&auth);
+    let before = context
+        .vfs
+        .reply_attributes(&auth, id)
+        .await
+        .map_or(nfs::pre_op_attr::Void, |v| {
+            nfs::pre_op_attr::attributes(nfs::wcc_attr {
+                size: v.size,
+                mtime: v.mtime,
+                ctime: v.ctime,
+            })
+        });
+    let write = WriteRequestContext {
+        rpc: RpcRequestContext {
+            xid: message.xid,
+            client_addr: context.client_addr.clone(),
+            connection_incarnation,
+        },
+        requested_stability,
+    };
+    let Some(result) = context.vfs.write_streamed(&write, &auth, id, offset, body).await? else {
+        return Ok(None);
+    };
+    let mut reply = Vec::new();
+    nfs_handlers::write_result(message.xid, count, before, result, &mut reply)?;
+    Ok(Some(reply))
+}
 
 pub(crate) async fn handle_rpc(
     input: &mut Cursor<Vec<u8>>,

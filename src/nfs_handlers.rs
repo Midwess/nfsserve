@@ -12,10 +12,12 @@ use crate::nfs;
 use crate::nfs::stable_how;
 use crate::rpc::*;
 use crate::tcp::MAX_RPC_RECORD_BYTES;
-use crate::vfs::{AuthContext, CommitRequestContext, RpcRequestContext, VFSCapabilities, WriteRequestContext};
+use crate::vfs::{
+    AuthContext, CommitRequestContext, RpcRequestContext, VFSCapabilities, WriteRequestContext, WriteResult,
+};
 use crate::xdr::*;
 
-const MAX_NFS_IO_BYTES: u32 = 1024 * 1024;
+pub(crate) const MAX_NFS_IO_BYTES: u32 = 1024 * 1024;
 // XDR list tail: a false next-entry discriminator followed by the EOF bool.
 const DIRECTORY_LIST_TAIL_BYTES: usize = 8;
 // Minimum XDR entry: true discriminator + fileid + empty opaque name + cookie.
@@ -1251,11 +1253,21 @@ pub async fn nfsproc3_write(
     };
 
     let data = bytes::Bytes::from(std::mem::take(input.get_mut())).slice(start..start + length);
-    match context
+    let result = context
         .vfs
         .write_owned_with_context(&write_context, &auth_from_context(context), id, offset, data)
-        .await
-    {
+        .await;
+    write_result(xid, count, pre_obj_attr, result, output)
+}
+
+pub(crate) fn write_result(
+    xid: u32,
+    count: u32,
+    pre_obj_attr: nfs::pre_op_attr,
+    result: Result<WriteResult, nfs::nfsstat3>,
+    output: &mut impl Write,
+) -> Result<(), anyhow::Error> {
+    match result {
         Ok(result) => {
             debug!("write success {:?} --> {:?}", xid, result.attributes);
             let res = WRITE3resok {

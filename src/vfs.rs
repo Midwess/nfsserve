@@ -82,6 +82,13 @@ pub enum VFSCapabilities {
     ReadWrite,
 }
 
+/// A bounded WRITE payload on the original RPC connection.
+#[async_trait]
+pub trait WriteBody: Send {
+    async fn readable(&mut self) -> std::io::Result<()>;
+    fn try_read_vectored(&mut self, slices: &mut [std::io::IoSliceMut<'_>]) -> std::io::Result<usize>;
+}
+
 /// Transport-level metadata describing the RPC request being served
 #[derive(Clone, Debug)]
 pub struct RpcRequestContext {
@@ -186,6 +193,23 @@ fn wcc(before: Option<fattr3>, after: Option<fattr3>) -> wcc_data {
 pub trait NFSFileSystem: Sync {
     /// Returns the set of capabilities supported
     fn capabilities(&self) -> VFSCapabilities;
+
+    /// Payload size accepted by the optional streaming WRITE path.
+    fn streamed_write_size(&self) -> Option<usize> {
+        None
+    }
+
+    /// Return `None` before consuming any bytes to use the ordinary WRITE path.
+    async fn write_streamed(
+        &self,
+        _context: &WriteRequestContext,
+        _auth: &AuthContext,
+        _id: fileid3,
+        _offset: u64,
+        _body: &mut dyn WriteBody,
+    ) -> std::io::Result<Option<Result<WriteResult, nfsstat3>>> {
+        Ok(None)
+    }
     /// Maximum length of a filename component in bytes, reported by NFSv3 PATHCONF.
     fn name_max(&self) -> u32 {
         255
