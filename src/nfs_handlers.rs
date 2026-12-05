@@ -2212,25 +2212,19 @@ pub async fn nfsproc3_readlink(
         return Ok(());
     }
     let id = id.unwrap();
-    let symlink_attr = context
-        .vfs
-        .reply_attributes(&auth_from_context(context), id)
-        .await
-        .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes);
-    match context.vfs.readlink(&auth_from_context(context), id).await {
-        Ok(path) => {
-            debug!(" {:?} --> {:?}", xid, path);
-            make_success_reply(xid).serialize(output)?;
+    let auth = auth_from_context(context);
+    make_success_reply(xid).serialize(output)?;
+    match context.vfs.readlink_with_attributes(&auth, id).await {
+        Ok((target, attributes)) => {
             nfs::nfsstat3::NFS3_OK.serialize(output)?;
-            symlink_attr.serialize(output)?;
-            path.serialize(output)?;
+            attributes
+                .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes)
+                .serialize(output)?;
+            target.serialize(output)?;
         },
-        Err(stat) => {
-            // failed to read link
-            // retry with failure and the post_op_attr
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            symlink_attr.serialize(output)?;
+        Err(status) => {
+            status.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?;
         },
     }
     Ok(())
@@ -2405,16 +2399,6 @@ pub async fn nfsproc3_link<W: Write>(
         })
         .unwrap_or(nfs::pre_op_attr::Void);
 
-    // Helper to get post-operation attributes
-    let get_file_post_attr = || async {
-        context
-            .vfs
-            .reply_attributes(&auth_from_context(context), file_id)
-            .await
-            .map(nfs::post_op_attr::attributes)
-            .unwrap_or(nfs::post_op_attr::Void)
-    };
-
     let get_linkdir_post_attr = || async {
         context
             .vfs
@@ -2427,12 +2411,12 @@ pub async fn nfsproc3_link<W: Write>(
     // Create the hard link
     match context
         .vfs
-        .link(&auth_from_context(context), file_id, link_dir_id, &args.link.name)
+        .link_with_attributes(&auth_from_context(context), file_id, link_dir_id, &args.link.name)
         .await
     {
-        Ok(()) => {
+        Ok(attributes) => {
             let result = nfs::LINK3res::NFS3_OK(nfs::LINK3resok {
-                file_attributes: get_file_post_attr().await,
+                file_attributes: attributes.map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes),
                 linkdir_wcc: nfs::wcc_data {
                     before: linkdir_pre_attr,
                     after: get_linkdir_post_attr().await,

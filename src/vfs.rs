@@ -384,6 +384,16 @@ pub trait NFSFileSystem: Sync {
     /// Reads a symlink
     async fn readlink(&self, auth: &AuthContext, id: fileid3) -> Result<nfspath3, nfsstat3>;
 
+    /// Reads a symlink and returns any attributes obtained by that operation.
+    async fn readlink_with_attributes(
+        &self,
+        auth: &AuthContext,
+        id: fileid3,
+    ) -> Result<(nfspath3, Option<fattr3>), nfsstat3> {
+        let target = self.readlink(auth, id).await?;
+        Ok((target, self.reply_attributes(auth, id).await))
+    }
+
     /// Creates a special file (block device, character device, socket, or FIFO)
     /// If not supported due to readonly file system
     /// this should return Err(nfsstat3::NFS3ERR_ROFS)
@@ -408,6 +418,18 @@ pub trait NFSFileSystem: Sync {
         linkdirid: fileid3,
         linkname: &filename3,
     ) -> Result<(), nfsstat3>;
+
+    /// Creates a link and returns any updated attributes of the linked inode.
+    async fn link_with_attributes(
+        &self,
+        auth: &AuthContext,
+        id: fileid3,
+        dir: fileid3,
+        name: &filename3,
+    ) -> Result<Option<fattr3>, nfsstat3> {
+        self.link(auth, id, dir, name).await?;
+        Ok(self.reply_attributes(auth, id).await)
+    }
 
     /// Commit pending writes to stable storage
     /// Returns a write verifier that can be used to detect server restarts
