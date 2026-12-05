@@ -2225,41 +2225,15 @@ pub async fn nfsproc3_link<W: Write>(
         .map(nfs::post_op_attr::attributes)
         .unwrap_or(nfs::post_op_attr::Void);
 
-    let linkdir_pre_attr = context
+    let (result, directory) = context
         .vfs
-        .reply_attributes(&auth_from_context(context), link_dir_id)
-        .await
-        .map(|attr| {
-            nfs::pre_op_attr::attributes(nfs::wcc_attr {
-                size: attr.size,
-                mtime: attr.mtime,
-                ctime: attr.ctime,
-            })
-        })
-        .unwrap_or(nfs::pre_op_attr::Void);
-
-    let get_linkdir_post_attr = || async {
-        context
-            .vfs
-            .reply_attributes(&auth_from_context(context), link_dir_id)
-            .await
-            .map(nfs::post_op_attr::attributes)
-            .unwrap_or(nfs::post_op_attr::Void)
-    };
-
-    // Create the hard link
-    match context
-        .vfs
-        .link_with_attributes(&auth_from_context(context), file_id, link_dir_id, &args.link.name)
-        .await
-    {
+        .link_with_wcc(&auth_from_context(context), file_id, link_dir_id, &args.link.name)
+        .await;
+    match result {
         Ok(attributes) => {
             let result = nfs::LINK3res::NFS3_OK(nfs::LINK3resok {
                 file_attributes: attributes.map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes),
-                linkdir_wcc: nfs::wcc_data {
-                    before: linkdir_pre_attr,
-                    after: get_linkdir_post_attr().await,
-                },
+                linkdir_wcc: directory,
             });
             make_success_reply(xid).serialize(output)?;
             result.serialize(output)?;
@@ -2269,10 +2243,7 @@ pub async fn nfsproc3_link<W: Write>(
                 stat,
                 nfs::LINK3resfail {
                     file_attributes: file_pre_attr,
-                    linkdir_wcc: nfs::wcc_data {
-                        before: linkdir_pre_attr,
-                        after: get_linkdir_post_attr().await,
-                    },
+                    linkdir_wcc: directory,
                 },
             );
             make_success_reply(xid).serialize(output)?;

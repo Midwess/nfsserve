@@ -574,6 +574,19 @@ pub trait NFSFileSystem: Sync {
         Ok(self.reply_attributes(auth, id).await)
     }
 
+    /// Creates a hard link and returns the file attributes and parent WCC data.
+    async fn link_with_wcc(
+        &self,
+        auth: &AuthContext,
+        id: fileid3,
+        dir: fileid3,
+        name: &filename3,
+    ) -> (Result<Option<fattr3>, nfsstat3>, wcc_data) {
+        let before = self.reply_attributes(auth, dir).await;
+        let result = self.link_with_attributes(auth, id, dir, name).await;
+        (result, wcc(before, self.reply_attributes(auth, dir).await))
+    }
+
     /// Commit pending writes to stable storage
     /// Returns a write verifier that can be used to detect server restarts
     async fn commit(
