@@ -162,7 +162,7 @@ enum NFSProgram {
 pub async fn handle_nfs(
     xid: u32,
     call: call_body,
-    input: &mut impl Read,
+    input: &mut std::io::Cursor<Vec<u8>>,
     output: &mut impl Write,
     context: &RPCContext,
     connection_incarnation: u64,
@@ -1105,6 +1105,7 @@ pub async fn nfsproc3_readdir(
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(non_camel_case_types)]
 #[derive(Debug, Default)]
 struct WRITE3args {
@@ -1114,6 +1115,7 @@ struct WRITE3args {
     stable: u32,
     data: Vec<u8>,
 }
+#[cfg(test)]
 xdr_struct!(WRITE3args, file, offset, count, stable, data);
 
 #[allow(non_camel_case_types)]
@@ -1164,7 +1166,7 @@ union WRITE3res switch (nfsstat3 status) {
  */
 pub async fn nfsproc3_write(
     xid: u32,
-    input: &mut impl Read,
+    input: &mut std::io::Cursor<Vec<u8>>,
     output: &mut impl Write,
     context: &RPCContext,
     connection_incarnation: u64,
@@ -1178,22 +1180,38 @@ pub async fn nfsproc3_write(
         return Ok(());
     }
 
-    let mut args = WRITE3args::default();
-    args.deserialize(input)?;
+    let mut file = nfs::nfs_fh3::default();
+    let mut offset = 0u64;
+    let mut count = 0u32;
+    let mut stable = 0u32;
+    let mut length = 0u32;
+    file.deserialize(input)?;
+    offset.deserialize(input)?;
+    count.deserialize(input)?;
+    stable.deserialize(input)?;
+    length.deserialize(input)?;
+    let length = length as usize;
+    let start = usize::try_from(input.position())?;
+    let padded_end = length
+        .checked_add((4 - length % 4) % 4)
+        .and_then(|length| start.checked_add(length));
+    if padded_end.is_none_or(|end| end > input.get_ref().len()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete WRITE payload").into());
+    }
     debug!("nfsproc3_write({:?},...) ", xid);
     // sanity check the length
-    if args.count > MAX_NFS_IO_BYTES {
+    if count > MAX_NFS_IO_BYTES {
         make_success_reply(xid).serialize(output)?;
         nfs::nfsstat3::NFS3ERR_INVAL.serialize(output)?;
         nfs::wcc_data::default().serialize(output)?;
         return Ok(());
     }
-    if args.data.len() != args.count as usize {
+    if length != count as usize {
         garbage_args_reply_message(xid).serialize(output)?;
         return Ok(());
     }
     // sanity check the requested stability level
-    let requested_stability = match stable_how::from_u32(args.stable) {
+    let requested_stability = match stable_how::from_u32(stable) {
         Some(stability) => stability,
         None => {
             garbage_args_reply_message(xid).serialize(output)?;
@@ -1201,7 +1219,7 @@ pub async fn nfsproc3_write(
         },
     };
 
-    let id = context.vfs.fh_to_id(&args.file);
+    let id = context.vfs.fh_to_id(&file);
     if let Err(stat) = id {
         make_success_reply(xid).serialize(output)?;
         stat.serialize(output)?;
@@ -1232,9 +1250,10 @@ pub async fn nfsproc3_write(
         requested_stability,
     };
 
+    let data = bytes::Bytes::from(std::mem::take(input.get_mut())).slice(start..start + length);
     match context
         .vfs
-        .write_owned_with_context(&write_context, &auth_from_context(context), id, args.offset, args.data)
+        .write_owned_with_context(&write_context, &auth_from_context(context), id, offset, data)
         .await
     {
         Ok(result) => {
@@ -1244,7 +1263,7 @@ pub async fn nfsproc3_write(
                     before: pre_obj_attr,
                     after: nfs::post_op_attr::attributes(result.attributes),
                 },
-                count: args.count,
+                count,
                 committed: result.committed,
                 verf: result.verifier,
             };
@@ -2415,6 +2434,27 @@ mod tests {
         let mut expected = Vec::new();
         garbage_args_reply_message(xid).serialize(&mut expected).unwrap();
         assert_eq!(output, expected);
+    }
+
+    #[tokio::test]
+    async fn truncated_write_padding_is_rejected_before_dispatch() {
+        let fs = Arc::new(ContextRecordingFs::new(stable_how::FILE_SYNC, [0; 8]));
+        let context = test_context(fs.clone());
+        let args = WRITE3args {
+            file: fs.id_to_fh(7),
+            offset: 0,
+            count: 3,
+            stable: stable_how::FILE_SYNC as u32,
+            data: b"abc".to_vec(),
+        };
+        let mut request = Vec::new();
+        args.serialize(&mut request).unwrap();
+        request.pop();
+        let mut output = Vec::new();
+        assert!(nfsproc3_write(3, &mut Cursor::new(request), &mut output, &context, 1)
+            .await
+            .is_err());
+        assert!(fs.writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

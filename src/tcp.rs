@@ -259,14 +259,19 @@ async fn read_admitted_record_inner<R: AsyncRead + Unpin>(
         record
             .try_reserve_exact(length)
             .map_err(|error| anyhow::anyhow!("unable to reserve RPC record: {error}"))?;
-        record.resize(new_length, 0);
-        read_exact_with_idle_timeout(
-            reader,
-            &mut record[new_length - length..],
-            limits.fragment_idle_timeout,
-            "RPC record fragment",
-        )
-        .await?;
+        let mut fragment = (&mut *reader).take(length as u64);
+        while record.len() < new_length {
+            let read = tokio::time::timeout(limits.fragment_idle_timeout, fragment.read_buf(&mut record))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "RPC record fragment idle timeout"))??;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "connection closed during RPC record fragment",
+                )
+                .into());
+            }
+        }
         if is_last {
             return Ok(Some(AdmittedRecord { bytes: record, credit }));
         }

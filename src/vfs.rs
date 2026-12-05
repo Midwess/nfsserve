@@ -445,7 +445,7 @@ pub trait NFSFileSystem: Sync {
         auth: &AuthContext,
         id: fileid3,
         offset: u64,
-        data: Vec<u8>,
+        data: bytes::Bytes,
     ) -> Result<WriteResult, nfsstat3> {
         self.write_with_context(context, auth, id, offset, &data).await
     }

@@ -1,4 +1,4 @@
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
 use anyhow::anyhow;
 use tracing::{debug, error, trace, warn};
@@ -18,7 +18,7 @@ const NFS_WRITE_PROCEDURE: u32 = 7;
 const NFS_COMMIT_PROCEDURE: u32 = 21;
 
 pub(crate) async fn handle_rpc(
-    input: &mut impl Read,
+    input: &mut Cursor<Vec<u8>>,
     output: &mut impl Write,
     mut context: RPCContext,
     connection_incarnation: u64,
