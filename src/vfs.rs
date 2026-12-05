@@ -142,6 +142,19 @@ pub struct CreateReply {
     pub directory: wcc_data,
 }
 
+fn wcc(before: Option<fattr3>, after: Option<fattr3>) -> wcc_data {
+    wcc_data {
+        before: before.map_or(pre_op_attr::Void, |attr| {
+            pre_op_attr::attributes(wcc_attr {
+                size: attr.size,
+                mtime: attr.mtime,
+                ctime: attr.ctime,
+            })
+        }),
+        after: after.map_or(post_op_attr::Void, post_op_attr::attributes),
+    }
+}
+
 /// The basic API to implement to provide an NFS file system
 ///
 /// Opaque FH
@@ -305,6 +318,87 @@ pub trait NFSFileSystem: Sync {
     /// Removes a directory. The default preserves the legacy shared hook.
     async fn rmdir(&self, auth: &AuthContext, dir: fileid3, name: &filename3) -> Result<(), nfsstat3> {
         self.remove(auth, dir, name).await
+    }
+
+    /// Removes a file or directory and returns the parent's WCC data.
+    async fn remove_with_wcc(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+        directory: bool,
+    ) -> (Result<(), nfsstat3>, wcc_data) {
+        let before = self.reply_attributes(auth, dir).await;
+        let result = if directory {
+            self.rmdir(auth, dir, name).await
+        } else {
+            self.remove(auth, dir, name).await
+        };
+        (result, wcc(before, self.reply_attributes(auth, dir).await))
+    }
+
+    /// Renames an entry and returns WCC data for both parents.
+    async fn rename_with_wcc(
+        &self,
+        auth: &AuthContext,
+        from: fileid3,
+        name: &filename3,
+        to: fileid3,
+        new_name: &filename3,
+    ) -> (Result<(), nfsstat3>, wcc_data, wcc_data) {
+        let from_before = self.reply_attributes(auth, from).await;
+        let to_before = if from == to {
+            from_before
+        } else {
+            self.reply_attributes(auth, to).await
+        };
+        let result = self.rename(auth, from, name, to, new_name).await;
+        let from_after = self.reply_attributes(auth, from).await;
+        let to_after = if from == to {
+            from_after
+        } else {
+            self.reply_attributes(auth, to).await
+        };
+        (result, wcc(from_before, from_after), wcc(to_before, to_after))
+    }
+
+    /// Creates a directory and returns the parent's WCC data.
+    async fn mkdir_with_wcc(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+        attributes: &sattr3,
+    ) -> CreateReply {
+        let before = self.reply_attributes(auth, dir).await;
+        let file = self
+            .mkdir(auth, dir, name, attributes)
+            .await
+            .map(|(id, attrs)| (id, Some(attrs)));
+        CreateReply {
+            file,
+            directory: wcc(before, self.reply_attributes(auth, dir).await),
+        }
+    }
+
+    /// Creates a symlink and returns the parent's WCC data.
+    async fn symlink_with_wcc(
+        &self,
+        auth: &AuthContext,
+        dir: fileid3,
+        name: &filename3,
+        target: &nfspath3,
+        attributes: &sattr3,
+    ) -> CreateReply {
+        let before = self.reply_attributes(auth, dir).await;
+        let file = self
+            .symlink(auth, dir, name, target, attributes)
+            .await
+            .map(|(id, attrs)| (id, Some(attrs)));
+        CreateReply {
+            file,
+            directory: wcc(before, self.reply_attributes(auth, dir).await),
+        }
     }
 
     /// Reads the contents of a file returning (bytes, EOF)

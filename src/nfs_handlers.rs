@@ -1676,37 +1676,10 @@ pub async fn nfsproc3_remove(
     }
     let dirid = dirid.unwrap();
 
-    // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-
-    // delete!
-    let auth = auth_from_context(context);
-    let res = if directory {
-        context.vfs.rmdir(&auth, dirid, &dirops.name).await
-    } else {
-        context.vfs.remove(&auth, dirid, &dirops.name).await
-    };
-
-    // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
-    };
-    let wcc_res = nfs::wcc_data {
-        before: pre_dir_attr,
-        after: post_dir_attr,
-    };
-
+    let (res, wcc_res) = context
+        .vfs
+        .remove_with_wcc(&auth_from_context(context), dirid, &dirops.name, directory)
+        .await;
     match res {
         Ok(()) => {
             debug!("remove success");
@@ -1803,57 +1776,10 @@ pub async fn nfsproc3_rename(
     let from_dirid = from_dirid.unwrap();
     let to_dirid = to_dirid.unwrap();
 
-    // get the object attributes before the write
-    let pre_from_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), from_dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-
-    // get the object attributes before the write
-    let pre_to_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), to_dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-
-    // rename!
-    let res = context
+    let (res, from_wcc_res, to_wcc_res) = context
         .vfs
-        .rename(&auth_from_context(context), from_dirid, &fromdirops.name, to_dirid, &todirops.name)
+        .rename_with_wcc(&auth_from_context(context), from_dirid, &fromdirops.name, to_dirid, &todirops.name)
         .await;
-
-    // Re-read dir attributes for post op attr
-    let post_from_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), from_dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
-    };
-    let post_to_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), to_dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
-    };
-    let from_wcc_res = nfs::wcc_data {
-        before: pre_from_dir_attr,
-        after: post_from_dir_attr,
-    };
-
-    let to_wcc_res = nfs::wcc_data {
-        before: pre_to_dir_attr,
-        after: post_to_dir_attr,
-    };
-
     match res {
         Ok(()) => {
             debug!("rename success");
@@ -1943,34 +1869,12 @@ pub async fn nfsproc3_mkdir(
     // found the directory, get the attributes
     let dirid = dirid.unwrap();
 
-    // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-
-    let res = context
+    let reply = context
         .vfs
-        .mkdir(&auth_from_context(context), dirid, &args.dirops.name, &args.attributes)
+        .mkdir_with_wcc(&auth_from_context(context), dirid, &args.dirops.name, &args.attributes)
         .await;
-
-    // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
-    };
-    let wcc_res = nfs::wcc_data {
-        before: pre_dir_attr,
-        after: post_dir_attr,
-    };
-
+    let res = reply.file;
+    let wcc_res = reply.directory;
     match res {
         Ok((fid, fattr)) => {
             debug!("mkdir success --> {:?}, {:?}", fid, fattr);
@@ -1979,7 +1883,9 @@ pub async fn nfsproc3_mkdir(
             // serialize CREATE3resok
             let fh = context.vfs.id_to_fh(fid);
             nfs::post_op_fh3::handle(fh).serialize(output)?;
-            nfs::post_op_attr::attributes(fattr).serialize(output)?;
+            fattr
+                .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes)
+                .serialize(output)?;
             wcc_res.serialize(output)?;
         },
         Err(e) => {
@@ -2066,22 +1972,9 @@ pub async fn nfsproc3_symlink(
     // found the directory, get the attributes
     let dirid = dirid.unwrap();
 
-    // get the object attributes before the write
-    let pre_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => {
-            let wccattr = nfs::wcc_attr {
-                size: v.size,
-                mtime: v.mtime,
-                ctime: v.ctime,
-            };
-            nfs::pre_op_attr::attributes(wccattr)
-        },
-        None => nfs::pre_op_attr::Void,
-    };
-
-    let res = context
+    let reply = context
         .vfs
-        .symlink(
+        .symlink_with_wcc(
             &auth_from_context(context),
             dirid,
             &args.dirops.name,
@@ -2089,17 +1982,8 @@ pub async fn nfsproc3_symlink(
             &args.symlink.symlink_attributes,
         )
         .await;
-
-    // Re-read dir attributes for post op attr
-    let post_dir_attr = match context.vfs.reply_attributes(&auth_from_context(context), dirid).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
-    };
-    let wcc_res = nfs::wcc_data {
-        before: pre_dir_attr,
-        after: post_dir_attr,
-    };
-
+    let res = reply.file;
+    let wcc_res = reply.directory;
     match res {
         Ok((fid, fattr)) => {
             debug!("symlink success --> {:?}, {:?}", fid, fattr);
@@ -2108,7 +1992,9 @@ pub async fn nfsproc3_symlink(
             // serialize CREATE3resok
             let fh = context.vfs.id_to_fh(fid);
             nfs::post_op_fh3::handle(fh).serialize(output)?;
-            nfs::post_op_attr::attributes(fattr).serialize(output)?;
+            fattr
+                .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes)
+                .serialize(output)?;
             wcc_res.serialize(output)?;
         },
         Err(e) => {
