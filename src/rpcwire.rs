@@ -23,13 +23,26 @@ const NFS_COMMIT_PROCEDURE: u32 = 21;
 pub(crate) enum RpcReply {
     Buffered(Vec<u8>),
     Write(WriteReply),
+    Read {
+        header: Vec<u8>,
+        chunks: std::collections::VecDeque<bytes::Bytes>,
+        payload_len: usize,
+    },
 }
 
-impl AsRef<[u8]> for RpcReply {
-    fn as_ref(&self) -> &[u8] {
+impl RpcReply {
+    pub(crate) fn header(&self) -> &[u8] {
         match self {
             Self::Buffered(bytes) => bytes,
             Self::Write(reply) => reply.as_ref(),
+            Self::Read { header, .. } => header,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Read { header, payload_len, .. } => header.len() + payload_len.next_multiple_of(4),
+            _ => self.header().len(),
         }
     }
 }

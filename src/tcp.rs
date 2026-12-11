@@ -3,7 +3,7 @@ use std::io;
 use std::io::{Cursor, IoSlice, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -137,6 +137,31 @@ impl<R> Streaming<'_, R> {
 type RpcFuture = Pin<Box<dyn Future<Output = (anyhow::Result<Option<RpcReply>>, AdmissionCredit)> + Send>>;
 type Reply = (RpcReply, AdmissionCredit);
 
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+
+/// Requests admitted from every connection and not yet handled, the one in progress
+/// included. A server that serves calls on one thread reads it to decide whether a call
+/// may block that thread: with nothing else queued, blocking delays no one.
+pub fn queued_requests() -> usize {
+    QUEUED.load(Ordering::Relaxed)
+}
+
+/// One admitted request, counted in `QUEUED` until it is handled or dropped.
+struct Queued;
+
+impl Queued {
+    fn admit() -> Self {
+        QUEUED.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        QUEUED.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// A NFS Tcp Connection Handler
 pub struct NFSTcpListener<T: NFSFileSystem + Send + Sync + 'static> {
     listener: TcpListener,
@@ -197,7 +222,7 @@ async fn read_exact_with_idle_timeout<R: AsyncRead + Unpin>(
 
 async fn write_record_with_idle_timeout<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    reply: &[u8],
+    reply: &RpcReply,
     idle_timeout: Duration,
 ) -> anyhow::Result<()> {
     let length =
@@ -206,8 +231,35 @@ async fn write_record_with_idle_timeout<W: AsyncWrite + Unpin>(
         return Err(anyhow::anyhow!("RPC reply length exceeds record marker capacity"));
     }
     let marker = (length | (1 << 31)).to_be_bytes();
-    let mut slices = [IoSlice::new(&marker), IoSlice::new(reply)];
-    let mut pending = &mut slices[..if reply.is_empty() { 1 } else { 2 }];
+    if let RpcReply::Read { chunks, payload_len, .. } = reply {
+        let padding = payload_len.next_multiple_of(4) - payload_len;
+        let mut parts = [&marker[..], reply.header()].into_iter()
+            .chain(chunks.iter().map(|chunk| chunk.as_ref()))
+            .chain(std::iter::once(&[0; 3][..padding]))
+            .filter(|part| !part.is_empty());
+        let mut slices = [IoSlice::new(&[]); 16];
+        loop {
+            let mut count = 0;
+            for (slot, part) in slices.iter_mut().zip(&mut parts) {
+                *slot = IoSlice::new(part);
+                count += 1;
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            write_slices(writer, &mut slices[..count], idle_timeout).await?;
+        }
+    } else {
+        let mut prefix = [IoSlice::new(&marker), IoSlice::new(reply.header())];
+        write_slices(writer, &mut prefix, idle_timeout).await
+    }
+}
+
+async fn write_slices<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    mut pending: &mut [IoSlice<'_>],
+    idle_timeout: Duration,
+) -> anyhow::Result<()> {
     while !pending.is_empty() {
         let written = tokio::time::timeout(idle_timeout, writer.write_vectored(pending))
             .await
@@ -222,7 +274,7 @@ async fn write_record_with_idle_timeout<W: AsyncWrite + Unpin>(
 
 async fn write_record_with_deadlines<W: AsyncWrite + Unpin>(
     writer: &mut W,
-    reply: &[u8],
+    reply: &RpcReply,
     idle_timeout: Duration,
     total_timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -403,13 +455,12 @@ where
         (writer, reply_rx, false),
         move |(mut writer, mut receiver, writer_failed)| async move {
             let (reply, credit) = receiver.recv().await?;
-            let reply = reply.as_ref();
             let result = if writer_failed {
                 Ok(())
             } else if reply.len() > reply_limit {
                 Err(anyhow::anyhow!("RPC reply length {} exceeds limit {reply_limit}", reply.len()))
             } else {
-                write_record_with_deadlines(&mut writer, reply, reply_idle_timeout, reply_total_timeout).await
+                write_record_with_deadlines(&mut writer, &reply, reply_idle_timeout, reply_total_timeout).await
             };
             drop(credit);
             let writer_failed = writer_failed || result.is_err();
@@ -474,8 +525,10 @@ where
                         match record.record {
                             Record::Request(bytes) => {
                                 let record_context = context.clone();
+                                let queued = Queued::admit();
                                 inflight.push(Box::pin(async move {
                                     let result = handle_rpc(&mut Cursor::new(bytes), record_context, connection_incarnation).await;
+                                    drop(queued);
                                     (result, record.credit)
                                 }));
                             }

@@ -26,6 +26,30 @@ impl AuthContext {
         }
     }
 
+    pub(crate) fn allowed_access(&self, attributes: &fattr3) -> u32 {
+        let bits = if self.uid == 0 {
+            7
+        } else if self.uid == attributes.uid {
+            attributes.mode >> 6
+        } else if self.is_member_of_group(attributes.gid) {
+            attributes.mode >> 3
+        } else {
+            attributes.mode
+        };
+        let directory = matches!(attributes.ftype, ftype3::NF3DIR);
+        let mut allowed = 0;
+        if bits & 4 != 0 {
+            allowed |= ACCESS3_READ;
+        }
+        if bits & 2 != 0 && (!directory || bits & 1 != 0) {
+            allowed |= ACCESS3_MODIFY | ACCESS3_EXTEND;
+        }
+        if bits & 1 != 0 {
+            allowed |= if directory { ACCESS3_LOOKUP } else { ACCESS3_EXECUTE };
+        }
+        allowed
+    }
+
     /// Check if the user belongs to a specific group
     pub fn is_member_of_group(&self, gid: u32) -> bool {
         self.gid == gid || self.gids.contains(&gid)
@@ -193,6 +217,11 @@ fn wcc(before: Option<fattr3>, after: Option<fattr3>) -> wcc_data {
 pub trait NFSFileSystem: Sync {
     /// Returns the set of capabilities supported
     fn capabilities(&self) -> VFSCapabilities;
+
+    /// Credentials used by this export to authorize new opens.
+    fn access_identity<'a>(&'a self, caller: &'a AuthContext) -> &'a AuthContext {
+        caller
+    }
 
     /// Payload size accepted by the optional streaming WRITE path.
     fn streamed_write_size(&self) -> Option<usize> {
@@ -431,6 +460,18 @@ pub trait NFSFileSystem: Sync {
     /// EOF must be flagged if the end of the file is reached by the read.
     async fn read(&self, auth: &AuthContext, id: fileid3, offset: u64, count: u32)
         -> Result<(Vec<u8>, bool), nfsstat3>;
+
+    /// Returns owned payload chunks in file order for a vectored READ reply.
+    async fn read_chunks(
+        &self,
+        auth: &AuthContext,
+        id: fileid3,
+        offset: u64,
+        count: u32,
+    ) -> Result<(std::collections::VecDeque<bytes::Bytes>, bool), nfsstat3> {
+        let (data, eof) = self.read(auth, id, offset, count).await?;
+        Ok(([bytes::Bytes::from(data)].into(), eof))
+    }
 
     /// Writes the contents of a file returning (bytes, EOF)
     /// Note that offset/count may go past the end of the file and that

@@ -188,7 +188,7 @@ pub(crate) async fn handle_nfs(
         NFSProgram::NFSPROC3_NULL => nfsproc3_null(xid, input, output)?,
         NFSProgram::NFSPROC3_GETATTR => nfsproc3_getattr(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_LOOKUP => nfsproc3_lookup(xid, input, output, context).await?,
-        NFSProgram::NFSPROC3_READ => nfsproc3_read(xid, input, output, context).await?,
+        NFSProgram::NFSPROC3_READ => return nfsproc3_read(xid, input, context).await,
         NFSProgram::NFSPROC3_FSINFO => nfsproc3_fsinfo(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_ACCESS => nfsproc3_access(xid, input, output, context).await?,
         NFSProgram::NFSPROC3_PATHCONF => nfsproc3_pathconf(xid, input, output, context).await?,
@@ -355,15 +355,6 @@ struct READ3args {
 }
 xdr_struct!(READ3args, file, offset, count);
 
-#[allow(non_camel_case_types)]
-#[derive(Debug, Default)]
-struct READ3resok {
-    file_attributes: nfs::post_op_attr,
-    count: nfs::count3,
-    eof: bool,
-    data: Vec<u8>,
-}
-xdr_struct!(READ3resok, file_attributes, count, eof, data);
 /*
 READ3res NFSPROC3_READ(READ3args) = 6;
 
@@ -391,55 +382,59 @@ default:
    READ3resfail resfail;
 };
  */
-pub async fn nfsproc3_read(
+async fn nfsproc3_read(
     xid: u32,
     input: &mut impl Read,
-    output: &mut impl Write,
     context: &RPCContext,
-) -> Result<(), anyhow::Error> {
+) -> Result<RpcReply, anyhow::Error> {
     let mut args = READ3args::default();
     args.deserialize(input)?;
-    debug!("nfsproc3_read({:?},{:?}) ", xid, args);
-    if args.count > MAX_NFS_IO_BYTES {
-        make_success_reply(xid).serialize(output)?;
-        nfs::nfsstat3::NFS3ERR_INVAL.serialize(output)?;
-        nfs::post_op_attr::Void.serialize(output)?;
-        return Ok(());
-    }
-
-    let id = context.vfs.fh_to_id(&args.file);
-    if let Err(stat) = id {
-        make_success_reply(xid).serialize(output)?;
-        stat.serialize(output)?;
-        nfs::post_op_attr::Void.serialize(output)?;
-        return Ok(());
-    }
-    let id = id.unwrap();
-
-    let obj_attr = match context.vfs.reply_attributes(&auth_from_context(context), id).await {
-        Some(v) => nfs::post_op_attr::attributes(v),
-        None => nfs::post_op_attr::Void,
+    let mut header = Vec::new();
+    make_success_reply(xid).serialize(&mut header)?;
+    let file = if args.count > MAX_NFS_IO_BYTES {
+        Err(nfs::nfsstat3::NFS3ERR_INVAL)
+    } else {
+        context.vfs.fh_to_id(&args.file)
     };
-    match context.vfs.read(&auth_from_context(context), id, args.offset, args.count).await {
-        Ok((bytes, eof)) => {
-            let res = READ3resok {
-                file_attributes: obj_attr,
-                count: bytes.len() as u32,
-                eof,
-                data: bytes,
-            };
-            make_success_reply(xid).serialize(output)?;
-            nfs::nfsstat3::NFS3_OK.serialize(output)?;
-            res.serialize(output)?;
+    let id = match file {
+        Ok(id) => id,
+        Err(stat) => {
+            stat.serialize(&mut header)?;
+            nfs::post_op_attr::Void.serialize(&mut header)?;
+            return Ok(RpcReply::Buffered(header));
+        },
+    };
+    let auth = auth_from_context(context);
+    let attr = context
+        .vfs
+        .reply_attributes(&auth, id)
+        .await
+        .map_or(nfs::post_op_attr::Void, nfs::post_op_attr::attributes);
+    match context.vfs.read_chunks(&auth, id, args.offset, args.count).await {
+        Ok((chunks, eof)) => {
+            let length: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+            if length > args.count as usize {
+                nfs::nfsstat3::NFS3ERR_IO.serialize(&mut header)?;
+                attr.serialize(&mut header)?;
+                return Ok(RpcReply::Buffered(header));
+            }
+            nfs::nfsstat3::NFS3_OK.serialize(&mut header)?;
+            attr.serialize(&mut header)?;
+            (length as u32).serialize(&mut header)?;
+            eof.serialize(&mut header)?;
+            (length as u32).serialize(&mut header)?;
+            Ok(RpcReply::Read {
+                header,
+                chunks,
+                payload_len: length,
+            })
         },
         Err(stat) => {
-            error!("read error {:?} --> {:?}", xid, stat);
-            make_success_reply(xid).serialize(output)?;
-            stat.serialize(output)?;
-            obj_attr.serialize(output)?;
+            stat.serialize(&mut header)?;
+            attr.serialize(&mut header)?;
+            Ok(RpcReply::Buffered(header))
         },
     }
-    Ok(())
 }
 
 /*
@@ -517,12 +512,6 @@ pub async fn nfsproc3_fsinfo(
     Ok(())
 }
 
-const ACCESS3_READ: u32 = 0x0001;
-const ACCESS3_LOOKUP: u32 = 0x0002;
-const ACCESS3_MODIFY: u32 = 0x0004;
-const ACCESS3_EXTEND: u32 = 0x0008;
-const ACCESS3_DELETE: u32 = 0x0010;
-const ACCESS3_EXECUTE: u32 = 0x0020;
 /*
 
  ACCESS3res NFSPROC3_ACCESS(ACCESS3args) = 4;
@@ -572,19 +561,24 @@ pub async fn nfsproc3_access(
     }
     let id = id.unwrap();
 
-    let obj_attr = match context.vfs.getattr(&auth_from_context(context), id).await {
-        Ok(v) => nfs::post_op_attr::attributes(v),
-        Err(_) => nfs::post_op_attr::Void,
-    };
-    // TODO better checks here
-    if !matches!(context.vfs.capabilities(), VFSCapabilities::ReadWrite) {
-        access &= ACCESS3_READ | ACCESS3_LOOKUP;
-    }
-    debug!(" {:?} ---> {:?}", xid, access);
+    let caller = auth_from_context(context);
     make_success_reply(xid).serialize(output)?;
-    nfs::nfsstat3::NFS3_OK.serialize(output)?;
-    obj_attr.serialize(output)?;
-    access.serialize(output)?;
+    match context.vfs.getattr(&caller, id).await {
+        Ok(attr) => {
+            let identity = context.vfs.access_identity(&caller);
+            access &= identity.allowed_access(&attr);
+            if matches!(context.vfs.capabilities(), VFSCapabilities::ReadOnly) {
+                access &= nfs::ACCESS3_READ | nfs::ACCESS3_LOOKUP | nfs::ACCESS3_EXECUTE;
+            }
+            nfs::nfsstat3::NFS3_OK.serialize(output)?;
+            nfs::post_op_attr::attributes(attr).serialize(output)?;
+            access.serialize(output)?;
+        },
+        Err(status) => {
+            status.serialize(output)?;
+            nfs::post_op_attr::Void.serialize(output)?;
+        },
+    }
     Ok(())
 }
 
